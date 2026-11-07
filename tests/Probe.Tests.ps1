@@ -674,6 +674,25 @@ Describe 'C02b 复核基线走哪条路径' {
     }
 }
 
+Describe 'C02c 429 限流' {
+    It '429 归为 throttled，不能当作可用' {
+        $class = Get-DomainProbeClass -HeadExit 0 -HeadHttp '429' -RemoteOk $true
+        $class | Should -Be 'throttled'
+    }
+
+    It '没有诊断响应时也判为 throttled' {
+        # 429 不走 403/503 的诊断分支，不会被误判成 unverified/restricted
+        Get-DomainProbeClass -HeadExit 0 -HeadHttp '429' | Should -Be 'throttled'
+    }
+
+    It '连续 429 累加，其它结果清零' {
+        Get-ThrottleStreak -Streak 0 -Class 'throttled' | Should -Be 1
+        Get-ThrottleStreak -Streak 1 -Class 'throttled' | Should -Be 2
+        Get-ThrottleStreak -Streak 1 -Class 'ok' | Should -Be 0
+        Get-ThrottleStreak -Streak 1 -Class 'bad' | Should -Be 0
+    }
+}
+
 Describe 'C01 机房缓存写在预检之后被换成输入别名' {
     It '预置的 Path.tmp 是 hosts 的硬链接时不会截断 hosts' {
         $hosts = Join-Path $TestDrive 'cache-hosts'

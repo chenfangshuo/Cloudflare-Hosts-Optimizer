@@ -552,6 +552,18 @@ function Format-ResolveAddress {
     return $Ip
 }
 
+# 连续限流计数：429 累加，其它结果（成功或失败）清零。
+# 中间只要有一次正常响应，就说明不是持续限流，不能因为零散的两次 429 放弃该域名。
+function Get-ThrottleStreak {
+    [CmdletBinding()]
+    param(
+        [int]$Streak,
+        [AllowEmptyString()][string]$Class
+    )
+    if ($Class -eq 'throttled') { return $Streak + 1 }
+    return 0
+}
+
 function Get-CachableColos {
     [CmdletBinding()]
     param(
@@ -702,6 +714,9 @@ function Get-DomainProbeClass {
             if ($HeadHttp -eq '403') { return 'waf' }
             return 'bad'
         }
+        # 429 = 站点在限流（Too Many Requests）。既不是 1034，也不能当可用，
+        # 单独分类给主循环做"连续两次就跳过该域名"的判断。
+        '^429$' { return 'throttled' }
         default { return 'bad' }
     }
 }
@@ -850,6 +865,7 @@ function Get-ReasonText {
         'no-working-candidate'    = '无可用候选'
         'candidate-flaky'         = '候选不稳定'
         'baseline-ip-changed'     = '复核时基线换了 IP'
+        'throttled'               = '站点限流（429）'
         'candidate-budget-exhausted' = '候选请求预算已用尽'
         'baseline-failed-on-retest' = '复核时基线失败'
         'confirmed-class'         = '复核确认（状态）'
@@ -870,6 +886,7 @@ function Get-ActionText {
         'release'          = '交还 DNS'
         'drop'             = '丢弃'
         'keep-unreachable' = '保留（未验证）'
+        'skip'             = '跳过'
         'none'             = '未写入'
         'dns'              = '沿用 DNS'
     }

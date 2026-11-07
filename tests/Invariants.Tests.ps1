@@ -39,6 +39,12 @@ Describe 'F07 每 IP 请求预算' {
         $script:MainSource | Should -Match 'Get-BaselineRecheckPlan'
         $script:MainSource | Should -Match "Mode -eq 'ip'"
     }
+
+    It '连续 429 时跳过该域名，不做写入决策' {
+        $script:MainSource | Should -Match 'Get-ThrottleStreak'
+        $script:MainSource | Should -Match "Reason\s+=\s+'throttled'"
+        $script:MainSource | Should -Match "Action\s+=\s+'skip'"
+    }
 }
 
 Describe '沙箱写入不刷新系统 DNS' {

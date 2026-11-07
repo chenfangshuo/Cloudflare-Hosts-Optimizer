@@ -203,7 +203,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.6.2'
+$ScriptVersion = '0.6.3'
 # 脚本级参数在 Invoke-Main 里取不到 $PSBoundParameters，提前记下来：
 # 用户显式给的 -ProbeUrl 失败时不自动回退到备用端点；-InstallTask 用它决定透传哪些参数。
 $script:ScriptBoundParameters = @{}
@@ -1014,6 +1014,9 @@ function Invoke-Main {
             Class = $baseResult.Class; Ttfb = $baseResult.Ttfb
         }
         $baselineFromBlock = $previousMap.Contains($d)
+        # 连续 429 计数：基线一次 + 候选一次即视为站点在限流（见下面的跳过分支）
+        $throttleStreak = Get-ThrottleStreak -Streak 0 -Class $baseResult.Class
+        $domainThrottled = $false
 
         # 2) 候选：全局前 K + 补位 + 旧映射（去重，受 MaxDomainProbes 约束）
         $candidates = @()
@@ -1032,12 +1035,14 @@ function Invoke-Main {
             }
             [void]$seen.Add($p.IP)
             $probes++
+            $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
+            if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
             Start-Sleep -Milliseconds $VerifyDelayMs
         }
 
         # 前 K 个都没有可用结果时，才测补位候选
         $anyWorking = @($candidates | Where-Object { $_.Ok }).Count -gt 0
-        if (-not $anyWorking) {
+        if (-not $anyWorking -and -not $domainThrottled) {
             foreach ($p in $reserveCandidates) {
                 if ($probes -ge $MaxDomainProbes) { break }
                 if ($seen.Contains($p.IP)) { continue }
@@ -1049,11 +1054,13 @@ function Invoke-Main {
                 }
                 [void]$seen.Add($p.IP)
                 $probes++
+                $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
+                if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
                 Start-Sleep -Milliseconds $VerifyDelayMs
             }
         }
 
-        if ($baselineFromBlock) {
+        if ($baselineFromBlock -and -not $domainThrottled) {
             foreach ($ip in @($previousMap[$d] | Select-Object -Unique)) {
                 if ($probes -ge $MaxDomainProbes) { break }
                 if ($seen.Contains($ip)) { continue }
@@ -1065,6 +1072,8 @@ function Invoke-Main {
                 }
                 [void]$seen.Add($ip)
                 $probes++
+                $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
+                if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
                 Start-Sleep -Milliseconds $VerifyDelayMs
             }
         }
@@ -1073,7 +1082,7 @@ function Invoke-Main {
         $anyWorking = @($candidates | Where-Object { $_.Ok }).Count -gt 0
         $anyRestricted = ($baseline.Class -eq 'restricted') -or
             (@($candidates | Where-Object { $_.Class -eq 'restricted' }).Count -gt 0)
-        if (-not $anyWorking -and $anyRestricted) {
+        if (-not $anyWorking -and $anyRestricted -and -not $domainThrottled) {
             $dnsIps = @(Resolve-DnsName -Name $d -Type A -DnsOnly -NoHostsFile -ErrorAction SilentlyContinue |
                     Where-Object { $_.Type -eq 'A' -and $_.IPAddress } |
                     ForEach-Object { $_.IPAddress } |
@@ -1088,8 +1097,29 @@ function Invoke-Main {
                     IP = $ip; Colo = ''; Ok = $r.Ok; Class = $r.Class; Ttfb = $r.Ttfb; Source = 'dns'
                 }
                 [void]$seen.Add($ip)
+                $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
+                if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
                 Start-Sleep -Milliseconds $VerifyDelayMs
             }
+        }
+
+        # 3.5) 同一域名连续 2 次 429：站点在限流，本轮不动这个域名。
+        #      不进入选择/复核，也就不会写 hosts、不会被 -Prune 或 -DropUnreachable 删除。
+        if ($domainThrottled) {
+            $decisions += [pscustomobject]@{
+                Domain     = $d
+                BaselineIP = $baseline.IP
+                BaseState  = $baseline.Class
+                BaseTTFB   = if ($baseline.Ok) { [math]::Round($baseline.Ttfb, 3) } else { $null }
+                ChosenIP   = $baseline.IP
+                ChosenTTFB = if ($baseline.Ok) { [math]::Round($baseline.Ttfb, 3) } else { $null }
+                BestTTFB   = $null
+                ImprovePct = $null
+                Reason     = 'throttled'
+                Action     = 'skip'
+            }
+            Say ("{0,-24} 跳过本轮：站点连续返回 429（限流）" -f $d) 'Yellow'
+            continue
         }
 
         # 4) 选择：只有改善足够或基线失败才切换
@@ -1335,7 +1365,8 @@ function Invoke-Main {
         $parts = @()
         foreach ($pair in @(
                 @('update', '更新'), @('keep', '保留'), @('dns', '沿用 DNS'), @('release', '交还 DNS'),
-                @('drop', '丢弃'), @('keep-unreachable', '保留（未验证）'), @('none', '未写入')
+                @('drop', '丢弃'), @('keep-unreachable', '保留（未验证）'), @('skip', '跳过'),
+                @('none', '未写入')
             )) {
             $n = [int]$byAction[$pair[0]]
             if ($n -gt 0) { $parts += "$($pair[1]) $n" }
@@ -1347,7 +1378,7 @@ function Invoke-Main {
         $script:RunSummaryLine = $summaryText
         $script:RunCounts = @{
             updated    = [int]$byAction['update']
-            kept       = [int]$byAction['keep'] + [int]$byAction['dns']
+            kept       = [int]$byAction['keep'] + [int]$byAction['dns'] + [int]$byAction['skip']
             unverified = [int]$byAction['keep-unreachable'] + [int]$byAction['none'] + [int]$byAction['drop']
         }
 
@@ -1370,6 +1401,11 @@ function Invoke-Main {
     if ($failed.Count -gt 0) {
         Say '以下域名没有可用候选（可能非 CF、不可用或边缘受限），未写入：' 'Yellow'
         foreach ($f in $failed) { Say "- $f" 'DarkGray' }
+    }
+    $throttledDomains = @($decisions | Where-Object { $_.Action -eq 'skip' } | ForEach-Object { $_.Domain })
+    if ($throttledDomains.Count -gt 0) {
+        Say '以下域名本轮被站点限流（连续 429），已跳过、未做任何改动：' 'Yellow'
+        foreach ($f in $throttledDomains) { Say "- $f" 'DarkGray' }
     }
     Say 'hosts 只影响这些域名的网页/tracker；P2P 和 IPv6 对等连接不受影响。' 'DarkGray'
     Say '写入 A 记录后，Windows 通常不再使用 DNS 的 AAAA；应用自带解析器可能不同。' 'DarkGray'

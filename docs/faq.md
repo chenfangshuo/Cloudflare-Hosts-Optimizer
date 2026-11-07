@@ -142,6 +142,12 @@ IPv4/IPv6 都一样），不会因为域名有多条 A/AAAA 就换到另一条�
 想强制换值可以 `-MinImprovementPct 0 -MinImprovementMs 0`。机制见
 [design.md](design.md#为什么逐域名选择基线对比)。
 
+## 报告里显示“跳过”是什么意思？
+
+该域名连续两次 HEAD 都返回 429（站点限流）。这时脚本会停止对这个站点的剩余探测，本轮
+不切换、不改 hosts，也不会被 `-Prune` / `-DropUnreachable` 删除。429 只是"请求太多，慢一点"
+的临时状态（公网 IP 是 CGNAT 共享时，邻居的流量也可能触发），隔一段时间重跑一次即可。
+
 ## 为什么下载速度没有变快？
 
 hosts 只影响这些域名的网页解析（以及同域名的 tracker 汇报请求）。PT 的 P2P 传输是
