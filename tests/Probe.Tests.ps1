@@ -650,6 +650,30 @@ Describe 'C02 切换前复核的下一步' {
     }
 }
 
+Describe 'C02b 复核基线走哪条路径' {
+    It 'IPv4 基线固定成同一个 IP（--resolve）' {
+        $p = Get-BaselineRecheckPlan -BaselineIp '172.67.219.10'
+        $p.Mode | Should -Be 'ip'
+        $p.Ip | Should -Be '172.67.219.10'
+    }
+
+    It 'IPv6 基线同样固定成同一个 IP' {
+        $p = Get-BaselineRecheckPlan -BaselineIp '2606:4700:3031::ac43:db0a'
+        $p.Mode | Should -Be 'ip'
+        $p.Ip | Should -Be '2606:4700:3031::ac43:db0a'
+    }
+
+    It '拿不到基线 IP 时走系统解析' {
+        (Get-BaselineRecheckPlan -BaselineIp '').Mode | Should -Be 'system'
+    }
+
+    It 'IPv6 在 --resolve 里加方括号，IPv4 原样' {
+        Format-ResolveAddress -Ip '172.67.219.10' | Should -Be '172.67.219.10'
+        Format-ResolveAddress -Ip '2606:4700:3031::ac43:db0a' |
+            Should -Be '[2606:4700:3031::ac43:db0a]'
+    }
+}
+
 Describe 'C01 机房缓存写在预检之后被换成输入别名' {
     It '预置的 Path.tmp 是 hosts 的硬链接时不会截断 hosts' {
         $hosts = Join-Path $TestDrive 'cache-hosts'

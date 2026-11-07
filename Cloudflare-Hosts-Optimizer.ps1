@@ -203,7 +203,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.6.1'
+$ScriptVersion = '0.6.2'
 # 脚本级参数在 Invoke-Main 里取不到 $PSBoundParameters，提前记下来：
 # 用户显式给的 -ProbeUrl 失败时不自动回退到备用端点；-InstallTask 用它决定透传哪些参数。
 $script:ScriptBoundParameters = @{}
@@ -1102,11 +1102,19 @@ function Invoke-Main {
         if ($decision.Changed -and $decision.IP -and $baseline.Ok) {
             $best = @($candidates | Where-Object { $_.IP -eq $decision.IP } | Select-Object -First 1)
             if ($best.Count -gt 0) {
-                $b2 = Test-DomainIp -Domain $d -CurlExe $curlExe -NoResolve -MaxTime $VerifyTimeoutSec
+                # 基线复核按首次基线的 IP 固定下来：同一个域名常有多条 A/AAAA，重新走
+                # 系统解析会落到另一个边缘，两个 IP 的样本不能合并（见下面的 ip-changed）。
+                # IPv4/IPv6 都这样固定；hosts 仍然只写 IPv4。
+                $recheck = Get-BaselineRecheckPlan -BaselineIp $baseline.IP
+                $b2 = if ($recheck.Mode -eq 'ip') {
+                    Test-DomainIp -Domain $d -Ip $recheck.Ip -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
+                } else {
+                    Test-DomainIp -Domain $d -CurlExe $curlExe -NoResolve -MaxTime $VerifyTimeoutSec
+                }
                 Add-ProbeUse -Budget $ipProbes -Ip $b2.RemoteIp
                 Start-Sleep -Milliseconds $VerifyDelayMs
 
-                # 系统解析在两次探测之间换了 IP（可能是候选、第三个地址或 IPv6）：
+                # 万一 --resolve 没生效、复核仍落到别的 IP（候选、第三个地址或 IPv6）：
                 # 两个不同 IP 的样本不能合并成同一条基线，本次不切换。
                 # 注意：失败/受限但带着新 RemoteIp 的响应同样算“换了 IP”。
                 $recheckPlan = Get-RecheckPlan -BaselineIp $baseline.IP -B2 $b2 `

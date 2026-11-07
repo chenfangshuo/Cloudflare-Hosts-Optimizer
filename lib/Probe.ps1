@@ -531,6 +531,27 @@ function Get-RecheckPlan {
     return 'need-candidate'
 }
 
+# 复核基线时走哪条路：按首次基线解析到的 IP 固定（--resolve），两次 HEAD 才落在同一个
+# 边缘上。同一个域名常有两条 A 记录（甚至 AAAA），重新走系统解析可能换一条地址，
+# 样本没法合并，就会把"候选快一倍"误判成"复核时基线换了 IP"而放弃切换。
+# IPv6 地址由 Format-ResolveAddress 加方括号，写 hosts 仍然只用 IPv4。
+function Get-BaselineRecheckPlan {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$BaselineIp)
+    if ($BaselineIp) {
+        return [pscustomobject]@{ Mode = 'ip'; Ip = $BaselineIp }
+    }
+    return [pscustomobject]@{ Mode = 'system'; Ip = '' }
+}
+
+# curl --resolve 的地址写法：IPv6 用方括号包起来（文档写法，Windows 自带 curl 8 支持）。
+function Format-ResolveAddress {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Ip)
+    if ($Ip -match ':') { return "[$Ip]" }
+    return $Ip
+}
+
 function Get-CachableColos {
     [CmdletBinding()]
     param(
@@ -697,7 +718,7 @@ function Test-DomainIp {
         # 基线探测：不指定 IP，走系统当前的 hosts/DNS 路径
         [switch]$NoResolve
     )
-    $resolveArg = if ($NoResolve) { $null } else { "${Domain}:443:$Ip" }
+    $resolveArg = if ($NoResolve) { $null } else { "${Domain}:443:$(Format-ResolveAddress -Ip $Ip)" }
     $r = Invoke-CurlProbe -CurlExe $CurlExe -Url "https://$Domain/" -Resolve $resolveArg -Head -MaxTime $MaxTime
 
     $remoteOk = $NoResolve -or ($Ip -and $r.RemoteIp -eq $Ip)

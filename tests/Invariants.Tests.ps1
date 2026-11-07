@@ -33,6 +33,12 @@ Describe 'F07 每 IP 请求预算' {
         # 复核失败也不能跳过候选验证
         $script:MainSource | Should -Match "need-candidate"
     }
+
+    It '基线复核按首次基线 IP 固定，不重新走系统解析' {
+        # 多 A/AAAA 域名两次探测会落到不同边缘，导致明明更快也放弃切换
+        $script:MainSource | Should -Match 'Get-BaselineRecheckPlan'
+        $script:MainSource | Should -Match "Mode -eq 'ip'"
+    }
 }
 
 Describe '沙箱写入不刷新系统 DNS' {
