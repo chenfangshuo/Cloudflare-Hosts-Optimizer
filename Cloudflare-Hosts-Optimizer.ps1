@@ -203,7 +203,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.6.3'
+$ScriptVersion = '0.6.4'
 # 脚本级参数在 Invoke-Main 里取不到 $PSBoundParameters，提前记下来：
 # 用户显式给的 -ProbeUrl 失败时不自动回退到备用端点；-InstallTask 用它决定透传哪些参数。
 $script:ScriptBoundParameters = @{}
@@ -428,11 +428,11 @@ function Invoke-Doctor {
         if ($ProbeUrl) { $probeArgs['PrimaryUrl'] = $ProbeUrl }
         $probe = Resolve-ProbeEndpoint @probeArgs
         if (-not $probe.Ok) {
-            & $add '端点' '探测端点' 'FAIL' "$($probe.Url)：$($probe.Detail)。正式运行会中止（退出码 3）。"
+            & $add '端点' '探测端点' 'FAIL' "$($probe.Host)：$($probe.Detail)。正式运行会中止（退出码 3）。"
         } elseif ($probe.UsedFallback) {
             & $add '端点' '探测端点' 'WARN' $probe.Detail
         } else {
-            & $add '端点' '探测端点' 'OK' "$($probe.Url)（$($probe.Detail)）"
+            & $add '端点' '探测端点' 'OK' "$($probe.Host)（$($probe.Detail)）"
         }
 
         $speed = Test-SpeedEndpoint -CurlExe $curlExe -UrlTemplate $SpeedTestUrl
@@ -701,7 +701,17 @@ function Invoke-Main {
         if ($AllowUntrustedBackup) {
             Say '警告：-AllowUntrustedBackup 已启用；会接受普通用户可写目录里的备份，请确认来源。' 'Yellow'
         }
+        # 自动/显式回滚都会用目录里的其他备份做覆盖保护：把目录里会参与选择的备份和清单
+        # 都先纳入保护，回滚抛错后的报告写盘也不会覆盖它们（只读扫描，不创建目录）。
+        foreach ($p in @(Get-BackupInputPaths -BackupDirs $backupDirs)) {
+            $script:SafeInputPaths += $p
+        }
         $r = Invoke-HostsRollback -HostsPath $hostsPathResolved -BackupDir $backupDirs -BackupPath $RollbackFrom -Force:$Force -AllowUntrustedBackup:$AllowUntrustedBackup
+        # 自动回滚时入口不知道会选中哪份备份：把实际用到的 .bak 和清单纳入报告写盘前的保护集合
+        if ($r -and $r.Restored) {
+            $script:SafeInputPaths += $r.Restored
+            $script:SafeInputPaths += "$($r.Restored).json"
+        }
         if ($r.Unchanged) { Say "hosts 已经是该备份的内容，无需恢复：$($r.Restored)" 'Green' }
         else { Say "已恢复 hosts：$($r.Restored)" 'Green' }
         # 沙箱 -HostsPath 不参与系统 DNS 解析，也不需要管理员；只对系统 hosts 刷新
@@ -792,7 +802,7 @@ function Invoke-Main {
     $probe = Resolve-ProbeEndpoint @probeArgs
     if ($probe.UsedFallback) { Say "警告：$($probe.Detail)" 'Yellow' }
     if (-not $probe.Ok) {
-        Fail ("探测端点不可用：$($probe.Url)（$($probe.Detail)）。请检查网络；也可以用 -ProbeUrl 换一个 Cloudflare 托管的 trace 地址。可以先运行 -Doctor 检查环境。") 3
+        Fail ("探测端点不可用：$($probe.Host)（$($probe.Detail)）。请检查网络；也可以用 -ProbeUrl 换一个 Cloudflare 托管的 trace 地址。可以先运行 -Doctor 检查环境。") 3
     }
     Say "探测端点：$($probe.Host)" 'Gray'
     Say '延迟扫描和机房判断用的 trace 地址。' 'DarkGray'
@@ -997,6 +1007,7 @@ function Invoke-Main {
     $map = @{}
     $decisions = @()
     $dropPrevious = @()
+    $skippedDomains = @()
 
     Say '逐域名验证与选择（基线 = 当前 hosts/DNS 路径）...' 'Gray'
     $verifyIndex = 0
@@ -1021,19 +1032,19 @@ function Invoke-Main {
         # 2) 候选：全局前 K + 补位 + 旧映射（去重，受 MaxDomainProbes 约束）
         $candidates = @()
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        if ($baseline.IP -and $baseline.Ok) { [void]$seen.Add($baseline.IP) }
+        if ($baseline.IP -and $baseline.Ok) { [void]$seen.Add((ConvertTo-ComparableIp -Ip $baseline.IP)) }
         $probes = 0
 
         foreach ($p in $globalCandidates) {
             if ($probes -ge $MaxDomainProbes) { break }
-            if ($seen.Contains($p.IP)) { continue }
+            if ($seen.Contains((ConvertTo-ComparableIp -Ip $p.IP))) { continue }
             if (-not (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $p.IP)) { continue }
             $r = Test-DomainIp -Domain $d -Ip $p.IP -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
             Add-ProbeUse -Budget $ipProbes -Ip $p.IP
             $candidates += [pscustomobject]@{
                 IP = $p.IP; Colo = $p.Colo; Ok = $r.Ok; Class = $r.Class; Ttfb = $r.Ttfb; Source = 'global'
             }
-            [void]$seen.Add($p.IP)
+            [void]$seen.Add((ConvertTo-ComparableIp -Ip $p.IP))
             $probes++
             $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
             if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
@@ -1045,14 +1056,14 @@ function Invoke-Main {
         if (-not $anyWorking -and -not $domainThrottled) {
             foreach ($p in $reserveCandidates) {
                 if ($probes -ge $MaxDomainProbes) { break }
-                if ($seen.Contains($p.IP)) { continue }
+                if ($seen.Contains((ConvertTo-ComparableIp -Ip $p.IP))) { continue }
                 if (-not (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $p.IP)) { continue }
                 $r = Test-DomainIp -Domain $d -Ip $p.IP -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
                 Add-ProbeUse -Budget $ipProbes -Ip $p.IP
                 $candidates += [pscustomobject]@{
                     IP = $p.IP; Colo = $p.Colo; Ok = $r.Ok; Class = $r.Class; Ttfb = $r.Ttfb; Source = 'reserve'
                 }
-                [void]$seen.Add($p.IP)
+                [void]$seen.Add((ConvertTo-ComparableIp -Ip $p.IP))
                 $probes++
                 $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
                 if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
@@ -1063,14 +1074,14 @@ function Invoke-Main {
         if ($baselineFromBlock -and -not $domainThrottled) {
             foreach ($ip in @($previousMap[$d] | Select-Object -Unique)) {
                 if ($probes -ge $MaxDomainProbes) { break }
-                if ($seen.Contains($ip)) { continue }
+                if ($seen.Contains((ConvertTo-ComparableIp -Ip $ip))) { continue }
                 if (-not (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $ip)) { continue }
                 $r = Test-DomainIp -Domain $d -Ip $ip -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
                 Add-ProbeUse -Budget $ipProbes -Ip $ip
                 $candidates += [pscustomobject]@{
                     IP = $ip; Colo = ''; Ok = $r.Ok; Class = $r.Class; Ttfb = $r.Ttfb; Source = 'previous'
                 }
-                [void]$seen.Add($ip)
+                [void]$seen.Add((ConvertTo-ComparableIp -Ip $ip))
                 $probes++
                 $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
                 if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
@@ -1089,14 +1100,14 @@ function Invoke-Main {
                     Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-IpAllowed -Ip $_ -Ranges $ranges) } |
                     Select-Object -Unique | Select-Object -First 2)
             foreach ($ip in $dnsIps) {
-                if ($seen.Contains($ip)) { continue }
+                if ($seen.Contains((ConvertTo-ComparableIp -Ip $ip))) { continue }
                 if (-not (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $ip)) { continue }
                 $r = Test-DomainIp -Domain $d -Ip $ip -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
                 Add-ProbeUse -Budget $ipProbes -Ip $ip
                 $candidates += [pscustomobject]@{
                     IP = $ip; Colo = ''; Ok = $r.Ok; Class = $r.Class; Ttfb = $r.Ttfb; Source = 'dns'
                 }
-                [void]$seen.Add($ip)
+                [void]$seen.Add((ConvertTo-ComparableIp -Ip $ip))
                 $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $r.Class
                 if ($throttleStreak -ge 2) { $domainThrottled = $true; break }
                 Start-Sleep -Milliseconds $VerifyDelayMs
@@ -1106,19 +1117,9 @@ function Invoke-Main {
         # 3.5) 同一域名连续 2 次 429：站点在限流，本轮不动这个域名。
         #      不进入选择/复核，也就不会写 hosts、不会被 -Prune 或 -DropUnreachable 删除。
         if ($domainThrottled) {
-            $decisions += [pscustomobject]@{
-                Domain     = $d
-                BaselineIP = $baseline.IP
-                BaseState  = $baseline.Class
-                BaseTTFB   = if ($baseline.Ok) { [math]::Round($baseline.Ttfb, 3) } else { $null }
-                ChosenIP   = $baseline.IP
-                ChosenTTFB = if ($baseline.Ok) { [math]::Round($baseline.Ttfb, 3) } else { $null }
-                BestTTFB   = $null
-                ImprovePct = $null
-                Reason     = 'throttled'
-                Action     = 'skip'
-            }
+            $decisions += New-ThrottledDecision -Domain $d -Baseline $baseline
             Say ("{0,-24} 跳过本轮：站点连续返回 429（限流）" -f $d) 'Yellow'
+            $skippedDomains += $d
             continue
         }
 
@@ -1144,54 +1145,77 @@ function Invoke-Main {
                 Add-ProbeUse -Budget $ipProbes -Ip $b2.RemoteIp
                 Start-Sleep -Milliseconds $VerifyDelayMs
 
-                # 万一 --resolve 没生效、复核仍落到别的 IP（候选、第三个地址或 IPv6）：
-                # 两个不同 IP 的样本不能合并成同一条基线，本次不切换。
-                # 注意：失败/受限但带着新 RemoteIp 的响应同样算“换了 IP”。
-                $recheckPlan = Get-RecheckPlan -BaselineIp $baseline.IP -B2 $b2 `
-                    -CandidateBudgetAllows (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $best[0].IP)
-                if ($recheckPlan -eq 'ip-changed') {
-                    $decision = [pscustomobject]@{
-                        IP = $baseline.IP; Changed = $false; Reason = 'baseline-ip-changed'
-                        ImprovementPct = $null; BestIP = $best[0].IP; BestTtfb = $best[0].Ttfb
-                    }
-                } else {
-                    $c2 = $null
-                    if ($recheckPlan -eq 'need-candidate') {
-                        # 基线复核失败也要验证候选：早先一次成功不能替代这一次
-                        $c2 = Test-DomainIp -Domain $d -Ip $best[0].IP -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
-                        Add-ProbeUse -Budget $ipProbes -Ip $best[0].IP
-                        Start-Sleep -Milliseconds $VerifyDelayMs
-                    }
+                # 复核也计入连续 429：基线 + 候选两次都限流就整轮跳过
+                $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $b2.Class
+                if ($throttleStreak -ge 2) { $domainThrottled = $true }
 
-                    if (-not $c2) {
-                        # 预算不足，无法确认候选：保守不切换
+                if (-not $domainThrottled) {
+                    # 万一 --resolve 没生效、复核仍落到别的 IP（候选、第三个地址或 IPv6）：
+                    # 两个不同 IP 的样本不能合并成同一条基线，本次不切换。
+                    # 注意：失败/受限但带着新 RemoteIp 的响应同样算“换了 IP”。
+                    $recheckPlan = Get-RecheckPlan -BaselineIp $baseline.IP -B2 $b2 `
+                        -CandidateBudgetAllows (Test-ProbeBudgetAllows -Budget $ipProbes -Ip $best[0].IP)
+                    if ($recheckPlan -eq 'ip-changed') {
                         $decision = [pscustomobject]@{
-                            IP = $baseline.IP; Changed = $false; Reason = 'candidate-budget-exhausted'
+                            IP = $baseline.IP; Changed = $false; Reason = 'baseline-ip-changed'
                             ImprovementPct = $null; BestIP = $best[0].IP; BestTtfb = $best[0].Ttfb
                         }
                     } else {
-                        $baseSamples = @()
-                        if ($b2.Ok) { $baseSamples += $b2.Ttfb }
-                        $candSamples = @()
-                        if ($c2 -and $c2.Ok) { $candSamples += $c2.Ttfb }
+                        $c2 = $null
+                        if ($recheckPlan -eq 'need-candidate') {
+                            # 基线复核失败也要验证候选：早先一次成功不能替代这一次
+                            $c2 = Test-DomainIp -Domain $d -Ip $best[0].IP -CurlExe $curlExe -MaxTime $VerifyTimeoutSec
+                            Add-ProbeUse -Budget $ipProbes -Ip $best[0].IP
+                            Start-Sleep -Milliseconds $VerifyDelayMs
+                            $throttleStreak = Get-ThrottleStreak -Streak $throttleStreak -Class $c2.Class
+                            if ($throttleStreak -ge 2) { $domainThrottled = $true }
+                        }
 
-                        $confirm = Resolve-SwitchConfirmation -BaseTtfb $baseline.Ttfb -BestTtfb $best[0].Ttfb `
-                            -BaseSamples $baseSamples -CandidateSamples $candSamples `
-                            -CandidateFlaky:([bool]($c2 -and -not $c2.Ok)) -BaselineRetestFailed:(-not $b2.Ok) `
-                            -BaselineClass $b2.Class -CandidateClass $(if ($c2) { $c2.Class } else { '' }) `
-                            -Reason $decision.Reason `
-                            -MinImprovementPct $MinImprovementPct -MinImprovementMs $MinImprovementMs
+                        if ($domainThrottled) {
+                            # 复核阶段确认连续限流：下面统一走 skip
+                        } elseif (-not $c2) {
+                            # 预算不足，无法确认候选：保守不切换
+                            $decision = [pscustomobject]@{
+                                IP = $baseline.IP; Changed = $false; Reason = 'candidate-budget-exhausted'
+                                ImprovementPct = $null; BestIP = $best[0].IP; BestTtfb = $best[0].Ttfb
+                            }
+                        } else {
+                            $baseSamples = @()
+                            if ($b2.Ok) { $baseSamples += $b2.Ttfb }
+                            $candSamples = @()
+                            if ($c2 -and $c2.Ok) { $candSamples += $c2.Ttfb }
 
-                        # 复核中位数回写到两边（成功和失败都写），报告里的
-                        # BaseTTFB / ChosenTTFB / BestTTFB 才能和 ImprovePct 对得上。
-                        if ($null -ne $confirm.BaseMs) { $baseline.Ttfb = [double]$confirm.BaseMs / 1000.0 }
-                        if ($null -ne $confirm.BestMs) { $best[0].Ttfb = [double]$confirm.BestMs / 1000.0 }
+                            $confirm = Resolve-SwitchConfirmation -BaseTtfb $baseline.Ttfb -BestTtfb $best[0].Ttfb `
+                                -BaseSamples $baseSamples -CandidateSamples $candSamples `
+                                -CandidateFlaky:([bool]($c2 -and -not $c2.Ok)) -BaselineRetestFailed:(-not $b2.Ok) `
+                                -BaselineThrottled:($b2.Class -eq 'throttled') `
+                                -CandidateThrottled:([bool]($c2 -and $c2.Class -eq 'throttled')) `
+                                -BaselineClass $b2.Class -CandidateClass $(if ($c2) { $c2.Class } else { '' }) `
+                                -Reason $decision.Reason `
+                                -MinImprovementPct $MinImprovementPct -MinImprovementMs $MinImprovementMs
 
-                        $decision = Resolve-ConfirmedDecision -Confirm $confirm -Best $best[0] -BaselineIP $baseline.IP
+                            # 复核中位数回写到两边（成功和失败都写），报告里的
+                            # BaseTTFB / ChosenTTFB / BestTTFB 才能和 ImprovePct 对得上。
+                            if ($null -ne $confirm.BaseMs) { $baseline.Ttfb = [double]$confirm.BaseMs / 1000.0 }
+                            if ($null -ne $confirm.BestMs) { $best[0].Ttfb = [double]$confirm.BestMs / 1000.0 }
+
+                            $decision = Resolve-ConfirmedDecision -Confirm $confirm -Best $best[0] -BaselineIP $baseline.IP
+                        }
                     }
                 }
             }
         }
+
+        # 4c) 复核阶段也可能连续 429：跳过本轮，不写 hosts
+        if ($domainThrottled) {
+            $decisions += New-ThrottledDecision -Domain $d -Baseline $baseline
+            Say ("{0,-24} 跳过本轮：站点连续返回 429（限流）" -f $d) 'Yellow'
+            $skippedDomains += $d
+            continue
+        }
+
+        # 单次复核 429：保留基线（决定仍是 keep/dns），但本轮也不要改写这个域名的区块外条目
+        if ($decision.Reason -eq 'throttled') { $skippedDomains += $d }
 
         # 5) 行动
         $chosenSource = $null
@@ -1228,7 +1252,7 @@ function Invoke-Main {
         if ($decision.IP) {
             $chosen = @($candidates | Where-Object { $_.IP -eq $decision.IP } | Select-Object -First 1)
             if ($chosen.Count -gt 0) { $chosenTtfb = [math]::Round($chosen[0].Ttfb, 3) }
-            elseif ($decision.IP -eq $baseline.IP) { $chosenTtfb = [math]::Round($baseline.Ttfb, 3) }
+            elseif ((ConvertTo-ComparableIp -Ip $decision.IP) -eq (ConvertTo-ComparableIp -Ip $baseline.IP)) { $chosenTtfb = [math]::Round($baseline.Ttfb, 3) }
         } elseif ($action -in @('keep', 'keep-unreachable') -and $baseline.IP) {
             # 基线可用、本次没有可用候选：报告显示实际保留的地址，而不是空。
             $displayIp = $baseline.IP
@@ -1270,7 +1294,7 @@ function Invoke-Main {
     $updateStepName = if ($readOnly) { '生成计划' } else { '写入 hosts' }
     Start-Step $updateStepName '几秒'
     try {
-        $update = Update-HostsDocument -Document $doc -VerifiedMap $map -ManagedDomains $domainList -Prune:$Prune -DropPreviousDomains $dropPrevious
+        $update = Update-HostsDocument -Document $doc -VerifiedMap $map -ManagedDomains $domainList -Prune:$Prune -DropPreviousDomains $dropPrevious -SkippedDomains $skippedDomains
     } catch {
         Fail $_.Exception.Message 4
     }
@@ -1430,6 +1454,8 @@ $entryDomains = if ($DomainsFile) { Resolve-InputPath -Path $DomainsFile } else 
 $entryPlan = if ($PlanPath) { Resolve-InputPath -Path $PlanPath } else { Join-Path $Root 'plan.json' }
 $entryColo = if ($ColoCachePath) { Resolve-InputPath -Path $ColoCachePath } else { Get-ColoCacheDefaultPath -Root $Root }
 $entryInputs = @(Get-ProtectedInputPaths -HostsPath $HostsPath -DomainsFile $entryDomains -RollbackFrom $RollbackFrom)
+# 提前退出的路径（参数错误、Doctor 等）也要带着同一套输入集合去写报告
+$script:SafeInputPaths = @($entryInputs)
 $entryOutputs = @($script:ReportPathResolved, $entryPlan, $entryColo, (Join-Path $Root 'last-run.json'))
 $entryErrors = @(Get-OutputPathConflicts -Outputs $entryOutputs -InputPaths $entryInputs)
 if ($entryErrors.Count -gt 0) {

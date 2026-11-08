@@ -16,10 +16,10 @@ function Split-ProbeUrl {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Url)
     $u = $null
-    if (-not [uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$u)) { throw "ProbeUrl 不是合法 URL：$Url" }
+    if (-not [uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$u)) { throw 'ProbeUrl 不是合法 URL（需要 https://<host>/...）。' }
     if ($u.Scheme -ne 'https') { throw 'ProbeUrl 只允许 https。' }
     if ($u.UserInfo) { throw 'ProbeUrl 不允许包含凭据。' }
-    if (-not $u.Host) { throw "ProbeUrl 缺少主机名：$Url" }
+    if (-not $u.Host) { throw 'ProbeUrl 缺少主机名。' }
     if ($u.Fragment) { throw 'ProbeUrl 不允许包含 #片段。' }
     # --resolve 依赖按域名完成 TLS 握手；IP 字面量既没有 SNI 也没有证书匹配
     $ipAddr = $null

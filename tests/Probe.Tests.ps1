@@ -693,6 +693,104 @@ Describe 'C02c 429 限流' {
     }
 }
 
+Describe 'C02d 地址归一化、版本与限流决策' {
+    It 'IPv4-mapped IPv6 归一化成 IPv4' {
+        ConvertTo-ComparableIp -Ip '::ffff:172.67.219.10' | Should -Be '172.67.219.10'
+    }
+
+    It '普通地址与非法输入原样返回' {
+        ConvertTo-ComparableIp -Ip '172.67.219.10' | Should -Be '172.67.219.10'
+        ConvertTo-ComparableIp -Ip '2606:4700:3031::ac43:db0a' | Should -Be '2606:4700:3031::ac43:db0a'
+        ConvertTo-ComparableIp -Ip 'not-an-ip' | Should -Be 'not-an-ip'
+        ConvertTo-ComparableIp -Ip '' | Should -Be ''
+    }
+
+    It '预算键把同一物理地址算成一条' {
+        $b = @{}
+        Add-ProbeUse -Budget $b -Ip '::ffff:1.1.1.1'
+        Add-ProbeUse -Budget $b -Ip '1.1.1.1'
+        Test-ProbeBudgetAllows -Budget $b -Ip '1.1.1.1' | Should -BeFalse
+    }
+
+    It '复核比较把 mapped 与普通形式视为同一地址' {
+        $b2 = [pscustomobject]@{ RemoteIp = '::ffff:1.1.1.1'; Ok = $true; Class = 'ok'; Ttfb = 1 }
+        Get-RecheckPlan -BaselineIp '1.1.1.1' -B2 $b2 | Should -Be 'need-candidate'
+    }
+
+    It 'curl 版本解析' {
+        ConvertFrom-CurlVersionText -Text 'curl 8.21.0 (x86_64-w64-mingw32) libcurl/8.21.0' |
+            Should -Be '8.21.0'
+        ConvertFrom-CurlVersionText -Text 'curl 7.55.1 (Windows) libcurl/7.55.1' |
+            Should -Be '7.55.1'
+        ConvertFrom-CurlVersionText -Text '' | Should -Be ''
+    }
+
+    It '复核确认：基线或候选被限流时不切换' {
+        $r = Resolve-SwitchConfirmation -BaseTtfb 1.0 -BestTtfb 0.5 -BaselineThrottled
+        $r.Switch | Should -BeFalse
+        $r.Reason | Should -Be 'throttled'
+        $r2 = Resolve-SwitchConfirmation -BaseTtfb 1.0 -BestTtfb 0.5 -CandidateThrottled
+        $r2.Switch | Should -BeFalse
+        $r2.Reason | Should -Be 'throttled'
+    }
+
+    It 'New-ThrottledDecision 生成 skip 行' {
+        $b = [pscustomobject]@{ IP = '1.1.1.1'; Ok = $true; Class = 'ok'; Ttfb = 0.5 }
+        $d = New-ThrottledDecision -Domain 'a.example' -Baseline $b
+        $d.Reason | Should -Be 'throttled'
+        $d.Action | Should -Be 'skip'
+        $d.BaselineIP | Should -Be '1.1.1.1'
+        $d.BaseTTFB | Should -Be 0.5
+    }
+}
+
+Describe 'C02e 诊断 GET 的版本门槛与地址固定' {
+    It '旧版 curl 只发 HEAD，不发诊断 GET' {
+        Mock Test-CurlMaxFileSizeSupport { $false }
+        Mock Invoke-CurlProbe {
+            [pscustomobject]@{
+                ExitCode = 0; Http = '403'; RemoteIp = '1.1.1.1'; Ttfb = 0.1
+                Connect = 0; Tls = 0; Dns = 0; Bytes = 0; Total = 0; Raw = ''
+            }
+        }
+        $r = Test-DomainIp -Domain 'example.com' -Ip '1.1.1.1' -CurlExe 'curl.exe'
+        $r.Class | Should -Be 'unverified'
+        Should -Invoke Invoke-CurlProbe -Times 1 -Exactly
+    }
+
+    It '新版 curl 在 403 时补一次诊断 GET' {
+        Mock Test-CurlMaxFileSizeSupport { $true }
+        Mock Invoke-CurlProbe {
+            [pscustomobject]@{
+                ExitCode = 0; Http = '403'; RemoteIp = '1.1.1.1'; Ttfb = 0.1
+                Connect = 0; Tls = 0; Dns = 0; Bytes = 0; Total = 0; Raw = ''
+            }
+        }
+        $null = Test-DomainIp -Domain 'example.com' -Ip '1.1.1.1' -CurlExe 'curl.exe'
+        Should -Invoke Invoke-CurlProbe -Times 2 -Exactly
+    }
+
+    It '基线诊断固定到 HEAD 的地址；落到别的地址判 unverified' {
+        Mock Test-CurlMaxFileSizeSupport { $true }
+        Mock Invoke-CurlProbe {
+            if ($Head) {
+                return [pscustomobject]@{
+                    ExitCode = 0; Http = '403'; RemoteIp = '1.1.1.1'; Ttfb = 0.1
+                    Connect = 0; Tls = 0; Dns = 0; Bytes = 0; Total = 0; Raw = ''
+                }
+            }
+            return [pscustomobject]@{
+                ExitCode = 0; Http = '403'; RemoteIp = '2.2.2.2'; Ttfb = 0.1
+                Connect = 0; Tls = 0; Dns = 0; Bytes = 0; Total = 0; Raw = ''
+            }
+        }
+        $r = Test-DomainIp -Domain 'example.com' -CurlExe 'curl.exe' -NoResolve
+        $r.Class | Should -Be 'unverified'
+        Should -Invoke Invoke-CurlProbe -ParameterFilter { $Resolve -eq 'example.com:443:1.1.1.1' } `
+            -Times 1 -Exactly
+    }
+}
+
 Describe 'C01 机房缓存写在预检之后被换成输入别名' {
     It '预置的 Path.tmp 是 hosts 的硬链接时不会截断 hosts' {
         $hosts = Join-Path $TestDrive 'cache-hosts'

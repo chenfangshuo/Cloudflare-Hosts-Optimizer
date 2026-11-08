@@ -195,7 +195,7 @@ function Split-SpeedTestUrl {
     param([Parameter(Mandatory)][string]$UrlTemplate)
     $probeUrl = $UrlTemplate -replace '\{bytes\}', '1'
     $uri = $null
-    if (-not [uri]::TryCreate($probeUrl, [System.UriKind]::Absolute, [ref]$uri)) { throw "SpeedTestUrl 不是合法 URL：$UrlTemplate" }
+    if (-not [uri]::TryCreate($probeUrl, [System.UriKind]::Absolute, [ref]$uri)) { throw 'SpeedTestUrl 不是合法 URL（需要 https://<host>/...，可用 {bytes} 占位）。' }
     if ($uri.Scheme -ne 'https') { throw 'SpeedTestUrl 只允许 https。' }
     if ($uri.UserInfo) { throw 'SpeedTestUrl 不允许包含凭据。' }
     return [pscustomobject]@{
@@ -416,7 +416,9 @@ function Test-ProbeBudgetAllows {
     )
     if (-not $Ip) { return $true }
     # 每个域名、每个物理 IP 最多 2 次 HEAD（初测 + 切换前复核）
-    return ([int]$Budget[$Ip] -lt 2)
+    $key = ConvertTo-ComparableIp -Ip $Ip
+    if (-not $key) { return $true }
+    return ([int]$Budget[$key] -lt 2)
 }
 
 function Add-ProbeUse {
@@ -426,7 +428,9 @@ function Add-ProbeUse {
         [string]$Ip
     )
     if (-not $Ip) { return }
-    $Budget[$Ip] = 1 + [int]$Budget[$Ip]
+    $key = ConvertTo-ComparableIp -Ip $Ip
+    if (-not $key) { return }
+    $Budget[$key] = 1 + [int]$Budget[$key]
 }
 
 function Get-ColoCacheDefaultPath {
@@ -524,7 +528,8 @@ function Get-RecheckPlan {
         $B2,
         [bool]$CandidateBudgetAllows = $true
     )
-    if ($B2 -and $B2.RemoteIp -and $BaselineIp -and ($B2.RemoteIp -ne $BaselineIp)) {
+    if ($B2 -and $B2.RemoteIp -and $BaselineIp -and
+        ((ConvertTo-ComparableIp -Ip $B2.RemoteIp) -ne (ConvertTo-ComparableIp -Ip $BaselineIp))) {
         return 'ip-changed'
     }
     if (-not $CandidateBudgetAllows) { return 'budget-blocked' }
@@ -562,6 +567,77 @@ function Get-ThrottleStreak {
     )
     if ($Class -eq 'throttled') { return $Streak + 1 }
     return 0
+}
+
+# 跳过本轮时的决策行。主循环在"探测阶段就确认限流"和"复核阶段才确认限流"两处复用。
+function New-ThrottledDecision {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Domain,
+        $Baseline
+    )
+    $ip = if ($Baseline) { [string]$Baseline.IP } else { '' }
+    $ttfb = if ($Baseline -and $Baseline.Ok) { [math]::Round([double]$Baseline.Ttfb, 3) } else { $null }
+    return [pscustomobject]@{
+        Domain     = $Domain
+        BaselineIP = $ip
+        BaseState  = if ($Baseline) { [string]$Baseline.Class } else { '' }
+        BaseTTFB   = $ttfb
+        ChosenIP   = $ip
+        ChosenTTFB = $ttfb
+        BestTTFB   = $null
+        ImprovePct = $null
+        Reason     = 'throttled'
+        Action     = 'skip'
+    }
+}
+
+# 地址比较用：IPv4-mapped IPv6（::ffff:a.b.c.d）和 IPv4 是同一个物理地址。
+# 预算键、去重和"是不是同一个 IP"的判断都必须归一化，否则同一地址会被算两次。
+function ConvertTo-ComparableIp {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Ip)
+    if (-not $Ip) { return '' }
+    $addr = $null
+    if ([System.Net.IPAddress]::TryParse($Ip, [ref]$addr)) {
+        if ($addr.IsIPv4MappedToIPv6) { return $addr.MapToIPv4().ToString() }
+        return $addr.ToString()
+    }
+    return $Ip
+}
+
+# curl --version 首行 → 版本号。取不到返回空串。
+function ConvertFrom-CurlVersionText {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Text = '')
+    if (-not $Text) { return '' }
+    $m = [regex]::Match($Text, '(?i)\bcurl\s+(\d+\.\d+(?:\.\d+)?)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+# --max-filesize 对 chunked/无长度响应在 8.4.0 才生效（"let the max filesize option
+# stop too big transfers too"）。低于它或版本未知时不跑诊断 GET，宁可判 unverified。
+function Test-CurlMaxFileSizeSupport {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$CurlExe)
+    if (-not $script:CurlVersionSupport) { $script:CurlVersionSupport = @{} }
+    if ($script:CurlVersionSupport.ContainsKey($CurlExe)) {
+        return [bool]$script:CurlVersionSupport[$CurlExe]
+    }
+    $ok = $false
+    try {
+        $line = @(& $CurlExe -q --version 2>$null | Select-Object -First 1) -join ''
+        $v = ConvertFrom-CurlVersionText -Text $line
+        if ($v) {
+            $parsed = $null
+            if ([version]::TryParse($v, [ref]$parsed)) { $ok = ($parsed -ge [version]'8.4.0') }
+        }
+    } catch {
+        $ok = $false
+    }
+    $script:CurlVersionSupport[$CurlExe] = $ok
+    return $ok
 }
 
 function Get-CachableColos {
@@ -736,30 +812,48 @@ function Test-DomainIp {
     $resolveArg = if ($NoResolve) { $null } else { "${Domain}:443:$(Format-ResolveAddress -Ip $Ip)" }
     $r = Invoke-CurlProbe -CurlExe $CurlExe -Url "https://$Domain/" -Resolve $resolveArg -Head -MaxTime $MaxTime
 
-    $remoteOk = $NoResolve -or ($Ip -and $r.RemoteIp -eq $Ip)
+    $remoteOk = $NoResolve -or ($Ip -and
+        ((ConvertTo-ComparableIp -Ip $r.RemoteIp) -eq (ConvertTo-ComparableIp -Ip $Ip)))
     $diagExit = -1
     $diagHttp = ''
     $body = ''
 
     if ($r.ExitCode -eq 0 -and $remoteOk -and $r.Http -match '^(403|503)$') {
-        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('cf-body-' + [guid]::NewGuid().ToString('N') + '.txt')
-        try {
-            $diag = Invoke-CurlProbe -CurlExe $CurlExe -Url "https://$Domain/" `
-                -Resolve $resolveArg -MaxTime ([math]::Min($MaxTime, 6)) -Output $tmp -Range '0-8191' -MaxFileSize 65536
-            $diagExit = $diag.ExitCode
-            $diagHttp = $diag.Http
-            if ($diagExit -eq 0 -and $diagHttp -in @('200', '206', '403', '503') -and (Test-Path -LiteralPath $tmp)) {
-                # 只读前 16KB，避免错误页异常大时占用内存
-                $bytes = [IO.File]::ReadAllBytes($tmp)
-                $take = [math]::Min($bytes.Length, 16384)
-                if ($take -gt 0) { $body = [Text.Encoding]::UTF8.GetString($bytes, 0, $take) }
+        # 基线（NoResolve）的诊断 GET 必须固定在 HEAD 实际落到的地址上：
+        # 多 A/AAAA 域名重新解析可能换一条边缘，会把 A 的 403 用 B 的 1034 解释。
+        $diagResolve = $resolveArg
+        if ($NoResolve) {
+            $diagResolve = if ($r.RemoteIp) {
+                "${Domain}:443:$(Format-ResolveAddress -Ip $r.RemoteIp)"
+            } else { $null }
+        }
+        # 旧版 curl 的 --max-filesize 挡不住 chunked 正文；不支持时不发诊断 GET
+        $diagAllowed = $diagResolve -and (Test-CurlMaxFileSizeSupport -CurlExe $CurlExe)
+        if ($diagAllowed) {
+            $tmp = Join-Path ([IO.Path]::GetTempPath()) ('cf-body-' + [guid]::NewGuid().ToString('N') + '.txt')
+            try {
+                $diag = Invoke-CurlProbe -CurlExe $CurlExe -Url "https://$Domain/" `
+                    -Resolve $diagResolve -MaxTime ([math]::Min($MaxTime, 6)) -Output $tmp -Range '0-8191' -MaxFileSize 65536
+                $diagExit = $diag.ExitCode
+                $diagHttp = $diag.Http
+                $diagSameIp = ((ConvertTo-ComparableIp -Ip $diag.RemoteIp) -eq (ConvertTo-ComparableIp -Ip $r.RemoteIp))
+                if (-not $diagSameIp) {
+                    # 落到了别的地址：正文不能用来判断 HEAD 那条 IP
+                    $diagExit = -1
+                    $diagHttp = ''
+                } elseif ($diagExit -eq 0 -and $diagHttp -in @('200', '206', '403', '503') -and (Test-Path -LiteralPath $tmp)) {
+                    # 只读前 16KB，避免错误页异常大时占用内存
+                    $bytes = [IO.File]::ReadAllBytes($tmp)
+                    $take = [math]::Min($bytes.Length, 16384)
+                    if ($take -gt 0) { $body = [Text.Encoding]::UTF8.GetString($bytes, 0, $take) }
+                }
+            } catch {
+                $diagExit = -1
+                $diagHttp = ''
+                $body = ''
+            } finally {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
-        } catch {
-            $diagExit = -1
-            $diagHttp = ''
-            $body = ''
-        } finally {
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -802,7 +896,7 @@ function Select-DomainIp {
             ImprovementPct = $null; BestIP = $best.IP; BestTtfb = $best.Ttfb
         }
     }
-    if ($best.IP -eq $Baseline.IP) {
+    if ((ConvertTo-ComparableIp -Ip $best.IP) -eq (ConvertTo-ComparableIp -Ip $Baseline.IP)) {
         return [pscustomobject]@{
             IP = $Baseline.IP; Changed = $false; Reason = 'baseline-is-best'
             ImprovementPct = 0; BestIP = $best.IP; BestTtfb = $best.Ttfb
@@ -934,6 +1028,8 @@ function Resolve-SwitchConfirmation {
         [AllowEmptyCollection()][double[]]$CandidateSamples = @(),
         [switch]$CandidateFlaky,
         [switch]$BaselineRetestFailed,
+        [switch]$BaselineThrottled,
+        [switch]$CandidateThrottled,
         [AllowEmptyString()][string]$BaselineClass = '',
         [AllowEmptyString()][string]$CandidateClass = '',
         [ValidateSet('improved', 'better-class', 'baseline-no-ttfb', 'baseline-failed')][string]$Reason = 'improved',
@@ -941,6 +1037,10 @@ function Resolve-SwitchConfirmation {
         [ValidateRange(0, 5000)][int]$MinImprovementMs = 30
     )
 
+    if ($BaselineThrottled -or $CandidateThrottled) {
+        # 复核时被限流：不切换，也不把"基线不可达"当成切换理由
+        return [pscustomobject]@{ Switch = $false; Reason = 'throttled'; Pct = $null; BaseMs = $null; BestMs = $null }
+    }
     if ($CandidateFlaky) {
         return [pscustomobject]@{ Switch = $false; Reason = 'candidate-flaky'; Pct = $null; BaseMs = $null; BestMs = $null }
     }

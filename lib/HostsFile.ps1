@@ -238,6 +238,8 @@ function Update-HostsDocument {
         [Parameter(Mandatory)][hashtable]$VerifiedMap,
         [Parameter(Mandatory)][string[]]$ManagedDomains,
         [AllowEmptyCollection()][string[]]$DropPreviousDomains = @(),
+        # 本轮因 429 跳过的域名：区块外的手工/旧标签行一律原样保留，不做接管或解除注释
+        [AllowEmptyCollection()][string[]]$SkippedDomains = @(),
         [switch]$Prune
     )
 
@@ -259,6 +261,8 @@ function Update-HostsDocument {
     # 增量合并：成功 -> 更新；失败 -> 保留 previous；不在输入中 -> 默认保留
     $dropSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($x in $DropPreviousDomains) { [void]$dropSet.Add($x) }
+    $skippedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($x in $SkippedDomains) { [void]$skippedSet.Add($x) }
 
     $final = [ordered]@{}
     foreach ($pair in $previous.GetEnumerator()) {
@@ -322,6 +326,7 @@ function Update-HostsDocument {
 
         if ($outside.Tagged.ContainsKey($i)) {
             $hostName = $outside.Tagged[$i].Host
+            if ($skippedSet.Contains($hostName)) { $out.Add($lines[$i]); continue }
             $work = $t.Substring($script:LegacyTag.Length).Trim()
             if ($final.Contains($hostName)) { $out.Add($script:LegacyTag + $work) }
             else { $out.Add($work) }
@@ -330,6 +335,7 @@ function Update-HostsDocument {
 
         if ($outside.Original.ContainsKey($i)) {
             $hostName = $outside.Original[$i].Host
+            if ($skippedSet.Contains($hostName)) { $out.Add($lines[$i]); continue }
             if ($final.Contains($hostName)) { $out.Add($script:LegacyTag + $t) }
             else { $out.Add($lines[$i]) }
             continue
@@ -811,6 +817,22 @@ function Exit-GlobalMutex {
     try { $State.Mutex.Dispose() } catch { }
 }
 
+# 自动回滚的保护集合：目录里所有会参与选择和覆盖保护的备份 + 清单。
+# 只读扫描；目录不存在时返回空。
+function Get-BackupInputPaths {
+    [CmdletBinding()]
+    param([string[]]$BackupDirs = @())
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($dir in @($BackupDirs)) {
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'hosts-*.bak' -File -ErrorAction SilentlyContinue)) {
+            $list.Add($f.FullName)
+            $list.Add("$($f.FullName).json")
+        }
+    }
+    return @($list)
+}
+
 function Write-HostsDocument {
     [CmdletBinding()]
     param(
@@ -860,6 +882,11 @@ function Write-HostsDocument {
             if ([Convert]::ToBase64String($readBack) -ne [Convert]::ToBase64String($bytes)) {
                 throw '临时文件读回校验失败。'
             }
+            # 备份/清单落盘期间可能被其他编辑器改过：替换前最后再确认一次
+            $beforeReplace = (Get-FileHash -LiteralPath $Document.Path -Algorithm SHA256).Hash
+            if ($beforeReplace -ne $Document.OriginalHash) {
+                throw 'hosts 在写入准备期间被其他程序修改，已中止且未写入。请重试。'
+            }
             [IO.File]::Replace($temp, $Document.Path, [NullString]::Value)
             $replaced = $true
         } catch {
@@ -890,16 +917,10 @@ function Write-HostsDocument {
         }
 
         if ($newHash -and -not $verified) {
-            # 内容不一致：自动还原，并把这次备份标成 aborted
-            Copy-Item -LiteralPath $backup.Path -Destination $Document.Path -Force
-            try {
-                $m1 = Read-JsonFile -Path $backup.ManifestPath
-                $m1.state = 'aborted'
-                $m1.postHash = $null
-                $m1.intendedHash = $null
-                Write-JsonFileAtomic -Path $backup.ManifestPath -Object $m1
-            } catch { }
-            throw '写入后校验失败，已自动从备份还原。'
+            # 替换后内容不是我们写的：可能是外部程序在 Replace 之后保存过。
+            # 不用备份覆盖（那会丢别人的改动）；但这次事务仍是"最新一次工具写入"，
+            # 必须保留为最新，否则默认回滚会跳过它、退回更早的版本。
+            $warning = 'hosts 在替换后被其他程序修改，已保留当前内容（未自动还原）；这次事务已标记为未验证。如需恢复请运行 -Rollback。'
         }
 
         # 完成标记写失败不影响“已经提交”这个事实：manifest 仍是 pending，
@@ -908,7 +929,11 @@ function Write-HostsDocument {
             $manifest = Read-JsonFile -Path $backup.ManifestPath
             if (-not $manifest) { throw '备份清单无法读取。' }
             $manifest.state = 'committed'
-            $manifest.postHash = if ($newHash) { $newHash } else { $null }
+            # 读回不一致时记录本次写入的 intendedHash，不把外部内容的哈希当成工具结果
+            $manifest.postHash = if ($newHash) { $expectedHash } else { $null }
+            if ($newHash -and -not $verified) {
+                $manifest | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+            }
             $manifest.committedAt = (Get-Date).ToString('o')
             Write-JsonFileAtomic -Path $backup.ManifestPath -Object $manifest
         } catch {
@@ -1173,6 +1198,11 @@ function Invoke-HostsRollback {
         [IO.File]::WriteAllBytes($temp, $backupBytes)
         if ((Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($temp))) -ne $backupHash) {
             throw '回滚临时文件校验失败，已中止。'
+        }
+        # 选择备份/读清单期间可能被其他编辑器改过：替换前最后再确认一次
+        $beforeReplace = (Get-FileHash -LiteralPath $HostsPath -Algorithm SHA256).Hash
+        if ($beforeReplace -ne $currentHash) {
+            throw 'hosts 在回滚准备期间被其他程序修改，已中止且未写入。请重试。'
         }
         [IO.File]::Replace($temp, $HostsPath, [NullString]::Value)
         $afterHash = (Get-FileHash -LiteralPath $HostsPath -Algorithm SHA256).Hash

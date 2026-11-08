@@ -207,7 +207,12 @@ function Get-ProtectedInputPaths {
     $list = @((Get-SystemHostsPath))
     if ($HostsPath) { $list += Resolve-InputPath -Path $HostsPath }
     if ($DomainsFile) { $list += Resolve-InputPath -Path $DomainsFile }
-    if ($RollbackFrom) { $list += Resolve-InputPath -Path $RollbackFrom }
+    if ($RollbackFrom) {
+        # 显式回滚时清单是必读文件：报告/计划指到 <bak>.json 会把它覆盖掉。
+        $resolved = Resolve-InputPath -Path $RollbackFrom
+        $list += $resolved
+        $list += "$resolved.json"
+    }
     return @($list)
 }
 

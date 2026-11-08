@@ -890,7 +890,8 @@ Describe 'C03 读回哈希失败后的回滚' {
         $script:c03HashCalls = 0
         Mock Get-FileHash {
             $script:c03HashCalls++
-            if ($script:c03HashCalls -eq 2) { throw 'Injected hash failure' }
+            # 1=提交前哈希，2=替换前二次哈希，3=替换后读回（这里故意让读回失败）
+            if ($script:c03HashCalls -eq 3) { throw 'Injected hash failure' }
             $bytes = [IO.File]::ReadAllBytes($LiteralPath)
             [pscustomobject]@{ Hash = (Get-Sha256Hex -Bytes $bytes) }
         }
@@ -907,6 +908,124 @@ Describe 'C03 读回哈希失败后的回滚' {
 
         { Invoke-HostsRollback -HostsPath $tmp -BackupDir $dir } | Should -Not -Throw
         (Get-Content -LiteralPath $tmp -Raw) | Should -Match '203\.0\.113\.10'
+    }
+}
+
+Describe 'C10 跳过域名的区块外行' {
+    It 'Original 与 Tagged 行都原样保留' {
+        $path = Join-Path $TestDrive 'c10-hosts'
+        $text = @(
+            '127.0.0.1 localhost'
+            ($script:LegacyTag + '10.0.0.9 cf.example.net')
+            '10.0.0.8 cf.example.net'
+            $script:BeginMarker
+            "10.0.0.1`tcf.example.net"
+            $script:EndMarker
+            ''
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($path, $text + "`r`n", [Text.ASCIIEncoding]::new())
+        $doc = Read-HostsDocument -Path $path
+        $u = Update-HostsDocument -Document $doc -VerifiedMap @{} -ManagedDomains @('cf.example.net') `
+            -SkippedDomains @('cf.example.net')
+        $lines = @($u.Text -split "`r?`n")
+        $lines | Should -Contain ($script:LegacyTag + '10.0.0.9 cf.example.net')
+        $lines | Should -Contain '10.0.0.8 cf.example.net'
+    }
+}
+
+Describe 'C11 替换前二次哈希' {
+    It '准备期间 hosts 被改动时中止、不改文件、清单不是 committed' {
+        $tmp = Join-Path $TestDrive 'c11-hosts'
+        New-HostsFixture -Path $tmp
+        $doc = Read-HostsDocument -Path $tmp
+        $u = Update-HostsDocument -Document $doc -VerifiedMap @{ 'cf.example.net' = @('10.0.0.1') } -ManagedDomains $script:AllDomains
+        $dir = Join-Path $TestDrive 'c11-bk'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $before = [IO.File]::ReadAllText($tmp)
+
+        $script:c11Calls = 0
+        Mock Get-FileHash {
+            $script:c11Calls++
+            if ($script:c11Calls -eq 1) {
+                $bytes = [IO.File]::ReadAllBytes($LiteralPath)
+                return [pscustomobject]@{ Hash = (Get-Sha256Hex -Bytes $bytes) }
+            }
+            return [pscustomobject]@{ Hash = ('a' * 64) }
+        }
+
+        { Write-HostsDocument -Document $doc -Update $u -BackupDir $dir -Version 'test' } |
+            Should -Throw '*写入准备期间被其他程序修改*'
+        [IO.File]::ReadAllText($tmp) | Should -Be $before
+
+        $manifest = Get-ChildItem -LiteralPath $dir -Filter '*.json' | Select-Object -First 1
+        $manifest | Should -Not -BeNullOrEmpty
+        (Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json).state |
+            Should -Be 'aborted'
+    }
+}
+
+Describe 'C13 读回未验证的事务仍是最新' {
+    It '读回不一致不抛错；清单标记未验证；默认回滚不退回更早版本' {
+        $tmp = Join-Path $TestDrive 'c13-hosts'
+        New-HostsFixture -Path $tmp
+        $originalText = [IO.File]::ReadAllText($tmp)
+        $dir = Join-Path $TestDrive 'c13-bk'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+        # 先放一份更早的已完成事务 W -> X（X 就是当前 hosts）
+        $oldBak = Join-Path $dir 'hosts-20260101-000001-aaaaaaaa.bak'
+        [IO.File]::WriteAllText($oldBak, "127.0.0.1 localhost`r`n203.0.113.99 old.example`r`n", [Text.ASCIIEncoding]::new())
+        $hW = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($oldBak))
+        $hX = Get-Sha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($originalText))
+        @{
+            createdAt = '2026-01-01T00:00:01.0000000+08:00'; hostsPath = $tmp
+            preHash = $hW; intendedHash = $hX; postHash = $hX; state = 'committed'
+            committedAt = '2026-01-01T00:00:02.0000000+08:00'
+        } | ConvertTo-Json | Set-Content -LiteralPath "$oldBak.json" -Encoding utf8
+
+        $doc = Read-HostsDocument -Path $tmp
+        $u = Update-HostsDocument -Document $doc -VerifiedMap @{ 'cf.example.net' = @('10.0.0.1') } -ManagedDomains $script:AllDomains
+
+        $script:c13Calls = 0
+        $script:c13Mode = 'write'
+        Mock Get-FileHash {
+            $bytes = [IO.File]::ReadAllBytes($LiteralPath)
+            $real = Get-Sha256Hex -Bytes $bytes
+            if ($script:c13Mode -eq 'write') {
+                $script:c13Calls++
+                # 1=提交前，2=替换前，3=替换后读回（模拟外部程序改回旧内容）
+                if ($script:c13Calls -eq 3) { return [pscustomobject]@{ Hash = ('b' * 64) } }
+            }
+            return [pscustomobject]@{ Hash = $real }
+        }
+
+        $w = Write-HostsDocument -Document $doc -Update $u -BackupDir $dir -Version 'test'
+        $w.Verified | Should -BeFalse
+        $w.Warning | Should -Match '未验证'
+        $m = Get-Content -LiteralPath "$($w.Backup).json" -Raw | ConvertFrom-Json
+        $m.state | Should -Be 'committed'
+        $m.verified | Should -BeFalse
+        $m.postHash | Should -Be $m.intendedHash
+
+        # 模拟外部编辑器把 hosts 改回写入前的内容
+        [IO.File]::WriteAllText($tmp, $originalText, [Text.ASCIIEncoding]::new())
+        $script:c13Mode = 'rollback'
+        $r = Invoke-HostsRollback -HostsPath $tmp -BackupDir $dir
+        $r.Unchanged | Should -BeTrue
+        [IO.File]::ReadAllText($tmp) | Should -Be $originalText
+    }
+}
+
+Describe 'C14 自动回滚的输入集合' {
+    It '返回目录里的备份和清单' {
+        $dir = Join-Path $TestDrive 'c14-bk'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $bak = Join-Path $dir 'hosts-20260101-000001-aaaaaaaa.bak'
+        [IO.File]::WriteAllText($bak, 'x')
+        [IO.File]::WriteAllText("$bak.json", '{}')
+        $list = @(Get-BackupInputPaths -BackupDirs @($dir))
+        $list | Should -Contain $bak
+        $list | Should -Contain "$bak.json"
     }
 }
 

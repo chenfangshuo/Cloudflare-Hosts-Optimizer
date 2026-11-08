@@ -7,25 +7,30 @@
 #>
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent $PSScriptRoot
+    . (Join-Path $script:RepoRoot 'lib\Safety.ps1')
+    . (Join-Path $script:RepoRoot 'lib\HostsFile.ps1')
     # 在临时目录里放一份源码副本再运行：脚本的 Root 取自身 PSScriptRoot，
     # 直接跑真实仓库会让失败运行（退出码 2）覆盖用户真实的 last-run.json。
     $script:SandboxRoot = Join-Path $TestDrive 'cli-repo'
     New-Item -ItemType Directory -Path $script:SandboxRoot -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Cloudflare-Hosts-Optimizer.ps1') -Destination $script:SandboxRoot
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Import-Domains.ps1') -Destination $script:SandboxRoot
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'lib') -Destination (Join-Path $script:SandboxRoot 'lib') -Recurse
     $script:Main = Join-Path $script:SandboxRoot 'Cloudflare-Hosts-Optimizer.ps1'
+    $script:ImportScript = Join-Path $script:SandboxRoot 'Import-Domains.ps1'
     $script:Pwsh = (Get-Process -Id $PID).Path
     if (-not $script:Pwsh) { $script:Pwsh = (Get-Command pwsh).Source }
 
     function Invoke-Cli {
         param(
             [string[]]$Arguments,
-            [string]$WorkingDirectory = $TestDrive
+            [string]$WorkingDirectory = $TestDrive,
+            [string]$Script = $script:Main
         )
         $old = Get-Location
         Push-Location $WorkingDirectory
         try {
-            $output = & $script:Pwsh -NoProfile -ExecutionPolicy Bypass -File $script:Main @Arguments 2>&1 | Out-String
+            $output = & $script:Pwsh -NoProfile -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | Out-String
             $code = $LASTEXITCODE
         } finally {
             Pop-Location
@@ -177,5 +182,92 @@ Describe 'C09 CLI 测试隔离' {
         $null = Invoke-Cli -Arguments @('-DryRun', '-Rollback', '-HostsPath', $h, '-ReportPath', $report)
         $after = if (Test-Path -LiteralPath $real) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($real)) } else { $null }
         $after | Should -Be $before
+    }
+}
+
+Describe 'C15 自动回滚异常时的清单保护' {
+    It '回滚因覆盖保护失败时，报告不会覆盖备份清单' {
+        $h = New-HostsFixture -Name 'c15-hosts'
+        $hX = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($h))
+        $plan = Get-HostsBackupPlan -HostsPath $h -FallbackRoot $script:SandboxRoot
+        $dir = @($plan.Dirs | Select-Object -First 1).Dir
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+        $bak = Join-Path $dir 'hosts-20260101-000001-aaaaaaaa.bak'
+        # 备份内容与当前 hosts 不同，且 postHash 对不上：回滚会走到覆盖保护并抛错
+        [IO.File]::WriteAllText($bak, "127.0.0.1 localhost`r`n203.0.113.99 old.example`r`n")
+        $hW = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($bak))
+        @{
+            createdAt = '2026-01-01T00:00:01.0000000+08:00'; hostsPath = $h
+            preHash = $hW; intendedHash = $hX; postHash = ('c' * 64); state = 'committed'
+            committedAt = '2026-01-01T00:00:02.0000000+08:00'
+        } | ConvertTo-Json | Set-Content -LiteralPath "$bak.json" -Encoding utf8
+
+        $bakBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes($bak))
+        $jsonBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$bak.json"))
+        # postHash 与当前 hosts 不一致：回滚会被覆盖保护拒绝（退出码 1），
+        # 此时报告不能把清单覆盖掉
+        $r = Invoke-Cli -Arguments @('-Rollback', '-HostsPath', $h, '-ReportPath', "$bak.json")
+        $r.ExitCode | Should -Be 1
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($bak)) | Should -Be $bakBefore
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes("$bak.json")) | Should -Be $jsonBefore
+    }
+
+    It '显式指定旧备份时无 -Force 拒绝，且报告不会覆盖最新清单' {
+        $h = New-HostsFixture -Name 'c15b-hosts'
+        $hX = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($h))
+        $plan = Get-HostsBackupPlan -HostsPath $h -FallbackRoot $script:SandboxRoot
+        $dir = @($plan.Dirs | Select-Object -First 1).Dir
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+        # 旧备份 W：显式恢复源
+        $oldBak = Join-Path $dir 'hosts-20260101-000001-aaaaaaaa.bak'
+        [IO.File]::WriteAllText($oldBak, "127.0.0.1 localhost`r`n203.0.113.99 old.example`r`n")
+        $hW = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($oldBak))
+        @{
+            createdAt = '2026-01-01T00:00:01.0000000+08:00'; hostsPath = $h
+            preHash = $hW; intendedHash = $hX; postHash = ('d' * 64); state = 'committed'
+            committedAt = '2026-01-01T00:00:02.0000000+08:00'
+        } | ConvertTo-Json | Set-Content -LiteralPath "$oldBak.json" -Encoding utf8
+
+        # 最新备份 N：提供覆盖保护哈希，与当前 hosts 不一致
+        $newBak = Join-Path $dir 'hosts-20260102-000001-bbbbbbbb.bak'
+        [IO.File]::WriteAllText($newBak, "127.0.0.1 localhost`r`n203.0.113.98 newer.example`r`n")
+        $hN = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes($newBak))
+        @{
+            createdAt = '2026-01-02T00:00:01.0000000+08:00'; hostsPath = $h
+            preHash = $hN; intendedHash = $hX; postHash = ('e' * 64); state = 'committed'
+            committedAt = '2026-01-02T00:00:02.0000000+08:00'
+        } | ConvertTo-Json | Set-Content -LiteralPath "$newBak.json" -Encoding utf8
+
+        $hostsBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes($h))
+        $newJsonBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$newBak.json"))
+        $r = Invoke-Cli -Arguments @('-Rollback', '-RollbackFrom', $oldBak, '-HostsPath', $h,
+            '-ReportPath', "$newBak.json")
+        $r.ExitCode | Should -Be 1
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($h)) | Should -Be $hostsBefore
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes("$newBak.json")) | Should -Be $newJsonBefore
+    }
+}
+
+Describe 'C12 导入脚本的路径保护' {
+    It '输出等于来源文件时拒绝，源文件不变' {
+        $src = Join-Path $TestDrive 'c12-src.txt'
+        [IO.File]::WriteAllText($src, "https://cf.example.net/`r`n")
+        $before = [IO.File]::ReadAllText($src)
+        $r = Invoke-Cli -Script $script:ImportScript `
+            -Arguments @('-Source', 'Text', '-Path', $src, '-OutFile', $src)
+        $r.ExitCode | Should -Be 2
+        [IO.File]::ReadAllText($src) | Should -Be $before
+    }
+
+    It 'MergeTarget 指向系统 hosts 时拒绝' {
+        $src = Join-Path $TestDrive 'c12-src2.txt'
+        [IO.File]::WriteAllText($src, "https://cf.example.net/`r`n")
+        $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+        $r = Invoke-Cli -Script $script:ImportScript `
+            -Arguments @('-Source', 'Text', '-Path', $src, '-Merge', '-MergeTarget', $hosts)
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match '系统 hosts'
     }
 }

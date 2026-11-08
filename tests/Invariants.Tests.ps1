@@ -42,8 +42,31 @@ Describe 'F07 每 IP 请求预算' {
 
     It '连续 429 时跳过该域名，不做写入决策' {
         $script:MainSource | Should -Match 'Get-ThrottleStreak'
-        $script:MainSource | Should -Match "Reason\s+=\s+'throttled'"
-        $script:MainSource | Should -Match "Action\s+=\s+'skip'"
+        $script:MainSource | Should -Match 'New-ThrottledDecision'
+        $probeLib = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'lib\Probe.ps1') -Raw
+        $probeLib | Should -Match "Reason\s+=\s+'throttled'"
+        $probeLib | Should -Match "Action\s+=\s+'skip'"
+    }
+
+    It '跳过域名的集合会传给 hosts 更新' {
+        $script:MainSource | Should -Match '-SkippedDomains \$skippedDomains'
+        $script:MainSource | Should -Match '\$skippedDomains \+= \$d'
+    }
+
+    It '入口与自动回滚都把输入集合放进 SafeInputPaths' {
+        $script:MainSource | Should -Match '\$script:SafeInputPaths = @\(\$entryInputs\)'
+        $script:MainSource | Should -Match '\$script:SafeInputPaths \+= \$r\.Restored'
+        $script:MainSource | Should -Match 'Get-BackupInputPaths -BackupDirs \$backupDirs'
+    }
+
+    It '单次复核 429 也加入跳过集合' {
+        $script:MainSource | Should -Match "\`$decision\.Reason -eq 'throttled'"
+        $script:MainSource | Should -Match '\$skippedDomains \+= \$d'
+    }
+
+    It 'curl 版本查询带 -q，不读 .curlrc' {
+        $probeLib = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'lib\Probe.ps1') -Raw
+        $probeLib | Should -Match '& \$CurlExe -q --version'
     }
 }
 

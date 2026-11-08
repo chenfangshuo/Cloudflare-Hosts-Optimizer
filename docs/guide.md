@@ -34,7 +34,7 @@
 ### 首次启动
 
 ```text
-Cloudflare-Hosts-Optimizer 0.6.3
+Cloudflare-Hosts-Optimizer 0.6.4
 域名 12 个 · hosts 已写入 10 个 · CFST 已安装
 上次运行：2026-11-01 10:28 · 写入 · 退出码 0
 最近提交：写入 · 2026-11-01 10:28
@@ -106,7 +106,8 @@ Cloudflare-Hosts-Optimizer 0.6.3
 
 ### 输出与合并
 
-默认输出 `domains.imported.txt`，**不会覆盖 `domains.txt`**。先打开检查，再合并：
+默认输出 `domains.imported.txt`，**不会覆盖 `domains.txt`**。先打开检查，再合并。
+输出路径和 `-MergeTarget` 都不能指向来源文件或系统 hosts，否则直接拒绝。
 
 ```powershell
 # 先备份、幂等、不会重复

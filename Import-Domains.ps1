@@ -65,6 +65,8 @@ $Root = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 . (Join-Path $Root 'lib\Domains.ps1')
 . (Join-Path $Root 'lib\Import.ps1')
 
+$sourcePath = if ($Path) { Resolve-InputPath -Path $Path } else { '' }
+
 function Fail {
     param([string]$Message, [int]$Code = 2)
     Write-Host "错误：$Message" -ForegroundColor Red
@@ -74,13 +76,13 @@ function Fail {
 try {
     $result = switch ($Source) {
         'Depiler' {
-            if (-not $Path) { throw '使用 -Source Depiler 时必须提供 -Path <备份.zip>' }
-            Get-DepilerDomains -ZipPath $Path -WithAlternates:$IncludeAlternates -WithOffline:$IncludeOffline
+            if (-not $sourcePath) { throw '使用 -Source Depiler 时必须提供 -Path <备份.zip>' }
+            Get-DepilerDomains -ZipPath $sourcePath -WithAlternates:$IncludeAlternates -WithOffline:$IncludeOffline
         }
         'ProxyBypass' { Get-ProxyBypassDomains }
         'Text' {
-            if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { throw "找不到文本文件：$Path" }
-            Get-TextDomains -Text (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)
+            if (-not $sourcePath -or -not (Test-Path -LiteralPath $sourcePath)) { throw "找不到文本文件：$sourcePath" }
+            Get-TextDomains -Text (Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8)
         }
         'Clipboard' {
             $txt = Get-Clipboard -Raw -ErrorAction SilentlyContinue
@@ -95,7 +97,12 @@ try {
 if (-not $result -or $result.Domains.Count -eq 0) { Fail '没有提取到任何域名。' 3 }
 
 if ($Merge) {
-    $target = if ($MergeTarget) { $MergeTarget } else { Join-Path $Root 'domains.txt' }
+    $target = if ($MergeTarget) { Resolve-InputPath -Path $MergeTarget } else { Join-Path $Root 'domains.txt' }
+    if (Test-SystemHostsPath -Path $target) { Fail "拒绝把合并目标指向系统 hosts：$target" }
+    if ($sourcePath) {
+        $conflict = Assert-OutputPathSafe -Path $target -InputPaths @($sourcePath)
+        if ($conflict) { Fail $conflict }
+    }
     $m = Merge-IntoDomainsFile -Target $target -NewDomains $result.Domains -SourceName $Source
     Write-Host "来源：$Source" -ForegroundColor Cyan
     Write-Host "说明：$($result.Note)" -ForegroundColor DarkGray
@@ -105,8 +112,13 @@ if ($Merge) {
     exit 0
 }
 
-$outPath = if ([IO.Path]::IsPathRooted($OutFile)) { $OutFile } else { Join-Path (Get-Location).Path $OutFile }
-if ((Resolve-Path -LiteralPath $outPath -ErrorAction SilentlyContinue) -and
+$outPath = Resolve-InputPath -Path $OutFile
+if (Test-SystemHostsPath -Path $outPath) { Fail "拒绝把输出指向系统 hosts：$outPath" }
+if ($sourcePath) {
+    $conflict = Assert-OutputPathSafe -Path $outPath -InputPaths @($sourcePath)
+    if ($conflict) { Fail $conflict }
+}
+if ((Test-Path -LiteralPath $outPath) -and
     ([IO.Path]::GetFileName($outPath) -ieq 'domains.txt') -and -not $Force) {
     Fail '拒绝直接覆盖 domains.txt。请先输出到 domains.imported.txt 人工检查，或使用 -Merge。'
 }
