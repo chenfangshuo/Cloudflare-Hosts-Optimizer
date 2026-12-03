@@ -98,12 +98,9 @@ if (-not $result -or $result.Domains.Count -eq 0) { Fail '没有提取到任何�
 
 if ($Merge) {
     $target = if ($MergeTarget) { Resolve-InputPath -Path $MergeTarget } else { Join-Path $Root 'domains.txt' }
-    if (Test-SystemHostsPath -Path $target) { Fail "拒绝把合并目标指向系统 hosts：$target" }
-    if ($sourcePath) {
-        $conflict = Assert-OutputPathSafe -Path $target -InputPaths @($sourcePath)
-        if ($conflict) { Fail $conflict }
-    }
-    $m = Merge-IntoDomainsFile -Target $target -NewDomains $result.Domains -SourceName $Source
+    try {
+        $m = Merge-IntoDomainsFile -Target $target -NewDomains $result.Domains -SourceName $Source -InputPaths @($sourcePath)
+    } catch { Fail (Protect-ErrorMessage -Text $_.Exception.Message) }
     Write-Host "来源：$Source" -ForegroundColor Cyan
     Write-Host "说明：$($result.Note)" -ForegroundColor DarkGray
     Write-Host "提取：$($result.Domains.Count) 个域名" -ForegroundColor Gray

@@ -20,6 +20,22 @@ function New-DoctorCheck {
     [pscustomobject]@{ Group = $Group; Name = $Name; Status = $Status; Detail = $Detail }
 }
 
+function Get-TunCheck {
+    try {
+        $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object {
+                $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'TAP|TUN|Wintun|WireGuard|Tailscale|Clash|Mihomo'
+            })
+    } catch {
+        $detail = Protect-ErrorMessage -Text $_.Exception.Message
+        return New-DoctorCheck '网络' 'TUN 网卡' 'FAIL' "无法确认 TUN 状态，网卡查询失败（$detail）。"
+    }
+    if ($adapters.Count -gt 0) {
+        $names = ($adapters | ForEach-Object { "$($_.Name)/$($_.InterfaceDescription)" }) -join '、'
+        return New-DoctorCheck '网络' 'TUN 网卡' 'WARN' "检测到可能的 TUN 网卡（$names）。扫描默认中止。"
+    }
+    return New-DoctorCheck '网络' 'TUN 网卡' 'OK' '未发现已知 TUN 虚拟网卡（不排除 WFP/透明代理）。'
+}
+
 function Get-DoctorExitCode {
     [CmdletBinding()]
     param([AllowEmptyCollection()][object[]]$Checks = @())

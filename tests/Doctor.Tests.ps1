@@ -102,6 +102,14 @@ Describe 'IPv4 / CIDR 覆盖' {
 }
 
 Describe 'Get-HostsDoctorInfo' {
+    It '首次运行只有 localhost 时通过自检' {
+        $path = New-HostsFixture -Path (Join-Path $TestDrive 'fresh') -Lines @('127.0.0.1 localhost')
+        $info = Get-HostsDoctorInfo -HostsPath $path
+        $info.Error | Should -BeNullOrEmpty
+        $info.HasBlock | Should -BeFalse
+        $info.Conflicts | Should -HaveCount 0
+    }
+
     It '正常区块' {
         $path = New-HostsFixture -Path (Join-Path $TestDrive 'hosts-ok') -Lines @(
             '127.0.0.1 localhost'

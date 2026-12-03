@@ -108,6 +108,7 @@ Cloudflare-Hosts-Optimizer 0.6.4
 
 默认输出 `domains.imported.txt`，**不会覆盖 `domains.txt`**。先打开检查，再合并。
 输出路径和 `-MergeTarget` 都不能指向来源文件或系统 hosts，否则直接拒绝。
+菜单确认后合并本次预览的名单，即使剪贴板或来源文件随后改变也一样。
 
 ```powershell
 # 先备份、幂等、不会重复
@@ -271,6 +272,7 @@ Get-Content .\last-report.txt
 
 ### 会被带进任务的参数
 
+定时任务以系统 hosts 为目标，注册时指定 `-HostsPath` 会被拒绝。要测试临时 hosts，请手动运行。
 注册任务时，命令行里显式给出的这些参数会一并写进任务：
 
 `-NoCfst`、`-ExperimentalRanges`、`-NoColoCache`、`-ColoCachePath`、
@@ -340,7 +342,7 @@ pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\Cloudflare-Hosts-O
 | `-TaskName` | 自动 | 自定义任务名；`-UninstallTask` 时可以只删指定的一个 |
 | `-TaskForce` | | 覆盖已存在的同名计划任务（与 `-Force` 无关） |
 | `-NoCfst` | | 不查找 cfst.exe，强制内置扫描 |
-| `-Force` | | 回滚时允许覆盖被其他程序改过的 hosts；或允许在 TUN 环境下继续 |
+| `-Force` | | 回滚时允许覆盖被其他程序改过的 hosts；扫描时允许在检测到 TUN 或网卡查询失败后继续 |
 | `-Prune` | | 删除不再出现在域名列表中的历史托管映射 |
 | `-CheckResolved` | | 写入后解析每个域名，报告系统实际返回的地址 |
 | `-ExperimentalRanges` | | 允许扫描 CF 官方列表之外的 104.28.0.0/14 |

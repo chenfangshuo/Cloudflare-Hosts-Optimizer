@@ -24,6 +24,7 @@ $CfstDir = Join-Path $Root 'cfst'
 
 . (Join-Path $Root 'lib\Safety.ps1')
 . (Join-Path $Root 'lib\Domains.ps1')
+. (Join-Path $Root 'lib\Import.ps1')
 . (Join-Path $Root 'lib\HostsFile.ps1')
 . (Join-Path $Root 'lib\Probe.ps1')
 . (Join-Path $Root 'lib\CfstInstaller.ps1')
@@ -301,8 +302,11 @@ function Invoke-ImportAction {
     if ($Spec.InputKind -eq 'Path') {
         $path = (Read-Host '输入文件路径（可把文件拖进来）').Trim('"').Trim()
         if (-not $path) { return }
+        $path = Resolve-InputPath -Path $path
     }
     $out = Join-Path $Root 'domains.imported.txt'
+    $conflict = Assert-OutputPathSafe -Path $out -InputPaths @($DomainsFile)
+    if ($conflict) { Write-Host $conflict -ForegroundColor Red; return }
     $args = @('-Source', $Spec.Source, '-OutFile', $out)
     if ($path) { $args += @('-Path', $path) }
     $exit = Invoke-Child -FilePath $ImportScript -Arguments $args
@@ -310,8 +314,12 @@ function Invoke-ImportAction {
         Write-Host "导入失败（退出码 $exit）。" -ForegroundColor Red
         return
     }
-    $lines = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue |
-        Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
+    $preview = Read-DomainsFile -Path $out
+    if ($preview.Invalid.Count -gt 0 -or $preview.Domains.Count -eq 0) {
+        Write-Host '预览文件为空或含无效域名，请重新导入。' -ForegroundColor Yellow
+        return
+    }
+    $lines = $preview.Domains
     Write-Host "提取到 $($lines.Count) 个域名：" -ForegroundColor Green
     $shown = 0
     foreach ($l in $lines) {
@@ -321,10 +329,13 @@ function Invoke-ImportAction {
     }
     $ans = Read-Host '合并到 domains.txt？[y/N]'
     if ($ans -match '^[Yy]') {
-        $mergeArgs = @('-Source', $Spec.Source, '-Merge', '-MergeTarget', $DomainsFile)
-        if ($path) { $mergeArgs += @('-Path', $path) }
-        $exit2 = Invoke-Child -FilePath $ImportScript -Arguments $mergeArgs
-        if ($exit2 -eq 0) { Write-Host '已合并到 domains.txt。' -ForegroundColor Green }
+        try {
+            $merge = Merge-IntoDomainsFile -Target $DomainsFile -NewDomains $lines -SourceName $Spec.Source -InputPaths @($path, $out)
+            Write-Host "已合并到 domains.txt，新增 $($merge.Added) 个域名。" -ForegroundColor Green
+            if ($merge.Backup) { Write-Host "备份：$($merge.Backup)" -ForegroundColor DarkGray }
+        } catch {
+            Write-Host "合并失败：$(Protect-ErrorMessage -Text $_.Exception.Message)" -ForegroundColor Red
+        }
     }
 }
 

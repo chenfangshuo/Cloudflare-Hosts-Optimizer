@@ -379,18 +379,21 @@ function Invoke-BuiltinLatencyScan {
         $traceHost = $using:probeHost
         $ok = 0; $ttf = @(); $colo = ''
         for ($i = 0; $i -lt $sampleCount; $i++) {
-            $fmt = '|@@|%{time_connect}|%{time_appconnect}|%{time_starttransfer}'
+            $fmt = '|@@|%{time_starttransfer}|%{http_code}|%{remote_ip}'
             $raw = & $curlPath -q -sS --noproxy '*' --max-redirs 0 --proto '=https' `
                 --max-time 6 --resolve "${traceHost}:443:$ip" `
                 -w $fmt $traceUrl 2>$null
             $exit = $LASTEXITCODE
             $s = ($raw -join "`n")
-            if ($s -match 'colo=([A-Za-z]{3})') { $colo = $matches[1].ToUpperInvariant() }
             if ($exit -ne 0) { continue }
-            $p = (($s -split '\|@@\|')[-1]) -split '\|'
+            $body, $metrics = $s -split '\|@@\|', -2
+            $p = $metrics -split '\|'
             if ($p.Count -lt 3) { continue }
+            if ($p[1] -in @('200', '206') -and $p[2] -eq $ip -and $body -match '(?m)^colo=([A-Za-z]{3})\s*$') {
+                $colo = $matches[1].ToUpperInvariant()
+            }
             $ok++
-            $ttf += [double]$p[2]
+            $ttf += [double]$p[0]
         }
         if ($ok -eq 0) { return }
         $sortedTtf = @($ttf | Sort-Object)
@@ -700,17 +703,26 @@ function Resolve-Colo {
     for ($i = 0; $i -lt $total; $i += $chunkSize) {
         $last = [math]::Min($i + $chunkSize - 1, $total - 1)
         $chunk = @($list[$i..$last])
-        $part = $chunk | ForEach-Object -Parallel {
+        $pending = @(foreach ($candidate in $chunk) {
+            if ($candidate.Colo -cmatch '^[A-Z]{3}$') { $rows.Add($candidate) }
+            else { $candidate }
+        })
+        $part = $pending | ForEach-Object -Parallel {
             $ip = $_.IP
             $curlPath = $using:CurlExe
             $traceUrl = $using:probeUrl
             $traceHost = $using:probeHost
             $raw = & $curlPath -q -sS --noproxy '*' --max-redirs 0 --proto '=https' `
                 --max-time 6 --resolve "${traceHost}:443:$ip" `
-                $traceUrl 2>$null
+                -w '|@@|%{http_code}|%{remote_ip}' $traceUrl 2>$null
             $s = ($raw -join "`n")
+            $body, $metrics = $s -split '\|@@\|', -2
+            $http, $remote = $metrics -split '\|', 2
             $colo = ''
-            if ($s -match 'colo=([A-Za-z]{3})') { $colo = $matches[1].ToUpperInvariant() }
+            if ($LASTEXITCODE -eq 0 -and $http -in @('200', '206') -and $remote -eq $ip -and
+                $body -match '(?m)^colo=([A-Za-z]{3})\s*$') {
+                $colo = $matches[1].ToUpperInvariant()
+            }
             [pscustomobject]@{ IP = $ip; Colo = $colo; Loss = $_.Loss; Ttfb = $_.Ttfb }
         } -ThrottleLimit 16
         foreach ($r in $part) { $rows.Add($r) }

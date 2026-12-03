@@ -29,6 +29,32 @@ BeforeAll {
     }
 }
 
+Describe '导入预览与合并' {
+    BeforeAll {
+        . (Join-Path $script:RepoRoot 'lib\Import.ps1')
+        . ([scriptblock]::Create((Get-MenuFunctionSource 'Invoke-ImportAction')))
+        function Invoke-Child { param($FilePath, $Arguments) }
+    }
+
+    It '确认时预览文件或原来源改变，仍合并屏幕上那批域名' {
+        $Root = $TestDrive
+        $ImportScript = 'offline'
+        $DomainsFile = Join-Path $Root 'domains.txt'
+        $previewFile = Join-Path $Root 'domains.imported.txt'
+        Mock Invoke-Child {
+            Set-Content -LiteralPath $previewFile -Value 'preview.example'
+            return 0
+        }
+        Mock Read-Host {
+            Set-Content -LiteralPath $previewFile -Value 'changed.example'
+            return 'y'
+        }
+        Invoke-ImportAction (Get-MenuActionSpec -Menu Import -Key '4')
+        (Read-DomainsFile $DomainsFile).Domains | Should -Be @('preview.example')
+        Should -Invoke Invoke-Child -Times 1 -Exactly
+    }
+}
+
 Describe '菜单定义' {
     It '四个菜单的条目数量' {
         @(Get-MenuItems -Menu Main).Count | Should -Be 11

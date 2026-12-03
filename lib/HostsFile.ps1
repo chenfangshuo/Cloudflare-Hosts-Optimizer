@@ -131,7 +131,7 @@ function Get-HostsOutsideInfo {
     param(
         [Parameter(Mandatory)][AllowEmptyString()][AllowEmptyCollection()][string[]]$Lines,
         [Parameter(Mandatory)]$BlockInfo,
-        [Parameter(Mandatory)][System.Collections.Generic.HashSet[string]]$ManagedSet
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$ManagedSet
     )
 
     $tagged = @{}
@@ -278,11 +278,12 @@ function Update-HostsDocument {
 
     # 被移除的托管域名如果还在区块外有条目（工具注释过的旧条目或用户手工行），
     # 删除区块行后它们仍会生效。这里只生成告警，不删除用户数据。
+    $preserveText = $final.Count -eq 0 -and -not $Prune -and $VerifiedMap.Count -eq 0 -and $previous.Count -eq 0
     $warnings = [System.Collections.Generic.List[object]]::new()
     foreach ($d in $dropSet) {
         if ($final.Contains($d)) { continue }
         foreach ($e in $outside.Tagged.GetEnumerator()) {
-            if ($e.Value.Host -ieq $d) {
+            if (-not $preserveText -and $e.Value.Host -ieq $d) {
                 $warnings.Add([pscustomobject]@{ Domain = $d; Line = $e.Key + 1; Ip = $e.Value.Ip; Kind = 'restored' })
             }
         }
@@ -294,7 +295,7 @@ function Update-HostsDocument {
     }
 
     # 没有任何新结果、也没有历史映射：保持文件原样（不因空白/换行规范化而写入）
-    if ($final.Count -eq 0 -and -not $Prune -and $VerifiedMap.Count -eq 0 -and $previous.Count -eq 0) {
+    if ($preserveText) {
         return [pscustomobject]@{
             Text = $Document.Text; Changed = $false
             FinalMap = [ordered]@{}; Conflicts = @(); Warnings = @($warnings)
@@ -742,6 +743,42 @@ function Write-JsonFileAtomic {
     }
 }
 
+# 首次快照独立于轮换；清单只记录来源和内容校验信息，不充当一次提交。
+function Save-InitialHostsSnapshot {
+    param([string]$BackupDir, [string]$Stamp, [string]$BackupPath, $Manifest)
+
+    $initial = Get-ChildItem -LiteralPath $BackupDir -Filter 'hosts-initial-*.bak' -File | Select-Object -First 1
+    if ($initial) {
+        $sidecar = "$($initial.FullName).json"
+        if (Test-Path -LiteralPath $sidecar) { return }
+        # 旧版缺清单：只能从同一时间、同一目标的原备份清单取得当时的哈希。
+        if ($initial.Name -notmatch '^hosts-initial-(\d{8}-\d{6}(?:\d{3})?)\.bak$') { return }
+        $oldStamp = $matches[1]
+        $isSystem = Test-SystemHostsPath -Path $Manifest.hostsPath
+        if ($isSystem -and -not (Test-BackupFileTrusted -Path $initial.FullName)) { return }
+        foreach ($file in @(Get-ChildItem -LiteralPath $BackupDir -Filter "hosts-$oldStamp-*.bak.json" -File)) {
+            if ($isSystem -and -not (Test-BackupFileTrusted -Path $file.FullName)) { continue }
+            $old = Read-JsonFile -Path $file.FullName
+            if (-not $old.preHash -or -not (Test-SamePath -Left $old.hostsPath -Right $Manifest.hostsPath)) { continue }
+            if ((Get-FileHash -LiteralPath $initial.FullName -Algorithm SHA256).Hash -eq $old.preHash) {
+                Write-JsonFileAtomic -Path $sidecar -Object ($old | Select-Object createdAt, version, hostsPath, preHash)
+                return
+            }
+        }
+        return
+    }
+
+    $initialPath = Join-Path $BackupDir "hosts-initial-$Stamp.bak"
+    $temp = Join-Path $BackupDir ('.initial-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($BackupPath, $temp)
+        [IO.File]::Move($temp, $initialPath)
+        Write-JsonFileAtomic -Path "$initialPath.json" -Object ($Manifest | Select-Object createdAt, version, hostsPath, preHash)
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Backup-HostsDocument {
     [CmdletBinding()]
     param(
@@ -777,11 +814,7 @@ function Backup-HostsDocument {
     $manifestPath = "$path.json"
     Write-JsonFileAtomic -Path $manifestPath -Object $manifest
 
-    # 首次接管快照，不参与轮换
-    $initial = Get-ChildItem -LiteralPath $BackupDir -Filter 'hosts-initial-*.bak' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $initial) {
-        Copy-Item -LiteralPath $path -Destination (Join-Path $BackupDir "hosts-initial-$stamp.bak") -Force
-    }
+    Save-InitialHostsSnapshot -BackupDir $BackupDir -Stamp $stamp -BackupPath $path -Manifest $manifest
 
     # 只保留最近 N 份普通备份；清单跟着备份一起删，避免 .json 无限堆积
     Get-ChildItem -LiteralPath $BackupDir -Filter 'hosts-2*.bak' -ErrorAction SilentlyContinue |

@@ -432,6 +432,47 @@ Describe '写入与回滚' {
 }
 
 Describe '备份轮换' {
+    It '首次快照可以在普通备份轮换后显式恢复，仍校验原始内容' {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'initial-rotate')).FullName
+        $h = Join-Path $TestDrive 'initial-target'
+        $doc = New-Doc $h
+        $originalHash = $doc.OriginalHash
+        foreach ($ip in @('192.0.2.1', '192.0.2.2')) {
+            $doc = Read-HostsDocument $h
+            $update = Update-HostsDocument $doc -VerifiedMap @{ 'example.org' = @($ip) } -ManagedDomains $script:AllDomains
+            $null = Write-HostsDocument $doc $update -BackupDir $dir
+        }
+        $initial = Get-ChildItem -LiteralPath $dir -Filter 'hosts-initial-*.bak'
+        $oldest = Get-ChildItem -LiteralPath $dir -Filter 'hosts-2*.bak' | Sort-Object Name | Select-Object -First 1
+        Remove-Item -LiteralPath $oldest.FullName, "$($oldest.FullName).json"
+        $result = Invoke-HostsRollback -HostsPath $h -BackupDir $dir -BackupPath $initial.FullName
+        $result.Unchanged | Should -BeFalse
+        (Get-FileHash $h).Hash | Should -Be $originalHash
+        Add-Content -LiteralPath $initial.FullName -Value 'changed'
+        { Invoke-HostsRollback -HostsPath $h -BackupDir $dir -BackupPath $initial.FullName -Force } | Should -Throw '*不一致*'
+    }
+
+    It '旧快照只在原始清单和内容都可核对时补清单 (<Case>)' -ForEach @(
+        @{ Case = '匹配'; MatchExpected = $true }
+        @{ Case = '内容有变'; MatchExpected = $false }
+        @{ Case = '目标不同'; MatchExpected = $false }
+        @{ Case = '缺原始清单'; MatchExpected = $false }
+    ) {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path $TestDrive $Case)).FullName
+        $doc = New-Doc (Join-Path $dir 'fixture')
+        $initial = Join-Path $dir 'hosts-initial-20260101-000000000.bak'
+        [IO.File]::WriteAllBytes($initial, $doc.Bytes)
+        if ($Case -ne '缺原始清单') {
+            $target = if ($Case -eq '目标不同') { Join-Path $dir 'other' } else { $doc.Path }
+            Write-JsonFileAtomic -Path (Join-Path $dir 'hosts-20260101-000000000-abcd1234.bak.json') -Object @{
+                preHash = $doc.OriginalHash; hostsPath = $target
+            }
+        }
+        if ($Case -eq '内容有变') { Add-Content -LiteralPath $initial -Value 'changed' }
+        $null = Backup-HostsDocument $doc -BackupDir $dir
+        (Test-Path -LiteralPath "$initial.json") | Should -Be $MatchExpected
+    }
+
     It '删除旧 .bak 时同时删除对应的 .json' {
         $dir = Join-Path $TestDrive 'rotate-bk'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null

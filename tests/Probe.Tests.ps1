@@ -450,8 +450,14 @@ Describe '机房缓存' {
 Describe 'Resolve-Colo 提前结束' {
     BeforeAll {
         # 假 curl：固定返回 SJC，用来验证提前结束和区域变化两条路径
-        $script:FakeCurl = Join-Path $TestDrive 'fake-curl.cmd'
-        "@echo off`r`necho colo=SJC`r`n" | Set-Content -LiteralPath $script:FakeCurl -Encoding ascii
+        $script:FakeCurl = Join-Path $TestDrive 'fake-colo.ps1'
+        Set-Content -LiteralPath $script:FakeCurl -Value @'
+$resolve = $args[[array]::IndexOf($args, '--resolve') + 1]
+$ip = ($resolve -split ':')[-1]
+'colo=SJC'
+"|@@|200|$ip"
+exit 0
+'@
         $script:Candidates = @(1..8 | ForEach-Object {
                 [pscustomobject]@{ IP = "192.0.2.$_"; Loss = 0.0; Ttfb = 0.1 }
             })
@@ -462,6 +468,54 @@ Describe 'Resolve-Colo 提前结束' {
                 -EarlyStopColos @('SJC') -EarlyStopMinProbe 4 -ChunkSize 4)
         $rows.Count | Should -Be 4
         $rows[0].Colo | Should -Be 'SJC'
+    }
+
+    It '同批只请求缺失或无效的机房代号' {
+        $curl = Join-Path $TestDrive 'count-colo.ps1'
+        Set-Content -LiteralPath $curl -Value @'
+$resolve = $args[[array]::IndexOf($args, '--resolve') + 1]
+$ip = ($resolve -split ':')[-1]
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot "$ip.called"), '1')
+'colo=SJC'
+"|@@|200|$ip"
+exit 0
+'@
+        $candidates = @(
+            [pscustomobject]@{ IP='192.0.2.1'; Colo='HKG'; Ttfb=0.1; Loss=0 }
+            [pscustomobject]@{ IP='192.0.2.2'; Colo=''; Ttfb=0.2; Loss=0 }
+            [pscustomobject]@{ IP='192.0.2.3'; Colo='????'; Ttfb=0.3; Loss=0 }
+        )
+        $rows = @(Resolve-Colo -CurlExe $curl -Candidates $candidates | Sort-Object IP)
+        $rows.Colo | Should -Be @('HKG', 'SJC', 'SJC')
+        $rows.Ttfb | Should -Be @(0.1, 0.2, 0.3)
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter '*.called' | Sort-Object Name).Name |
+            Should -Be @('192.0.2.2.called', '192.0.2.3.called')
+    }
+
+    It '内置扫描与机房补查只采纳同一 IP 的成功 trace 响应 (<Case>)' -ForEach @(
+        @{Case='valid'; Expected='HKG'}, @{Case='http-error'; Expected=''},
+        @{Case='wrong-ip'; Expected=''}, @{Case='partial-line'; Expected=''}
+    ) {
+        $curl = Join-Path $TestDrive 'scan-colo.ps1'
+        Set-Content -LiteralPath $curl -Value @'
+$resolve = $args[[array]::IndexOf($args, '--resolve') + 1]
+$ip = ($resolve -split ':')[-1]
+$case = ([uri]$args[-1]).Segments[-1]
+$http = if ($case -eq 'http-error') { '503' } else { '200' }
+if ($case -eq 'wrong-ip') { $ip = '203.0.113.1' }
+'other=|@@|inside-body'
+if ($case -eq 'partial-line') { 'not-colo=HKG' } else { 'colo=HKG' }
+$format = $args[[array]::IndexOf($args, '-w') + 1]
+if ($format.Contains('%{time_starttransfer}')) { "|@@|0.15|$http|$ip" } else { "|@@|$http|$ip" }
+exit 0
+'@
+        $rows = @(Invoke-BuiltinLatencyScan -CurlExe $curl -Candidates 1 -Samples 1 -Ranges @('192.0.2.0/24') -ProbeUrl "https://trace.example/$Case")
+        $rows | Should -HaveCount 1
+        $rows[0].Ttfb | Should -Be 0.15
+        $rows[0].Colo | Should -Be $Expected
+        $rows[0].Colo = ''
+        $lookup = @(Resolve-Colo -CurlExe $curl -Candidates $rows -ProbeUrl "https://trace.example/$Case")
+        $lookup[0].Colo | Should -Be $Expected
     }
 
     It '缓存区域没有出现时继续全量探测' {

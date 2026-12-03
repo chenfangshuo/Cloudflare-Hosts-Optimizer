@@ -2,8 +2,7 @@
 <#
     真实入口（子进程）的安全回归：输出路径碰撞与凭据脱敏。
 
-    这些用例都在“发任何网络请求之前”被拒绝（参数/路径校验阶段），
-    所以可以离线运行；不会碰真实 hosts，也不会访问任何站点。
+    使用临时源码副本与 hosts。覆盖扫描的用例替换网络调用，全部离线。
 #>
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -247,6 +246,92 @@ Describe 'C15 自动回滚异常时的清单保护' {
         $r.ExitCode | Should -Be 1
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($h)) | Should -Be $hostsBefore
         [Convert]::ToBase64String([IO.File]::ReadAllBytes("$newBak.json")) | Should -Be $newJsonBefore
+    }
+}
+
+Describe '任务注册与 hosts 目标' {
+    It '<Mode> 拒绝显式 -HostsPath' -ForEach @(@{Mode='DryRun'}, @{Mode='AutoApply'}) {
+        $h = New-HostsFixture -Name 'task-target'
+        $r = Invoke-Cli -Arguments @('-InstallTask', '-TaskMode', $Mode, '-HostsPath', $h,
+            '-DomainsFile', (Join-Path $TestDrive 'missing-domains.txt'))
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match '计划任务只支持系统 hosts'
+    }
+}
+
+Describe '离线扫描入口' {
+    BeforeAll {
+        $script:offlineRoot = Join-Path $TestDrive 'offline-run'
+        Copy-Item -LiteralPath $script:SandboxRoot -Destination $script:offlineRoot -Recurse
+        $script:offlineMain = Join-Path $script:offlineRoot 'Cloudflare-Hosts-Optimizer.ps1'
+        # 仅修改本组的临时副本，端点、站点、网卡、DNS 都由固定响应驱动。
+        Add-Content -LiteralPath (Join-Path $script:offlineRoot 'lib\RunSummary.ps1') -Value @'
+function Get-NetAdapter {
+    [CmdletBinding()] param()
+    $stateFile = Join-Path $script:RepoRoot 'adapter.txt'
+    if (Test-Path $stateFile) {
+        if ((Get-Content $stateFile) -eq 'unknown') { Write-Error '模拟网卡查询失败' }
+        else { [pscustomobject]@{ Name='test'; InterfaceDescription='Wintun'; Status='Up' } }
+    }
+}
+function Get-CurlExe { 'offline-curl' }
+function Resolve-ProbeEndpoint { [pscustomobject]@{ Ok=$true; Host='trace.example'; Url='https://trace.example/' } }
+function Test-SpeedEndpoint { [pscustomobject]@{ Ok=$true } }
+function Invoke-BuiltinLatencyScan { [pscustomobject]@{ IP='104.16.0.1'; Loss=0; Ttfb=0.2; Colo='SJC' } }
+function Invoke-ThroughputTest { param($Candidates) foreach ($c in $Candidates) { [pscustomobject]@{ IP=$c.IP; Valid=3; SpeedMBps=2 } } }
+function Resolve-DnsName { [pscustomobject]@{ Type='A'; IPAddress='104.16.0.3' } }
+function Test-DomainIp {
+    param($Domain, $Ip, $CurlExe, $MaxTime, [switch]$NoResolve)
+    if ($NoResolve) { $Ip = '104.16.0.2' }
+    $class = if ($Domain -eq 'working.example' -and $NoResolve) { 'bad' }
+             elseif ($Domain -eq 'manual.example' -and $Ip -ne '104.16.0.3') { 'restricted' }
+             else { 'ok' }
+    [pscustomobject]@{ Ok=($class -eq 'ok'); RemoteIp=$Ip; Class=$class; Ttfb=0.2 }
+}
+'@
+        $script:offlineHosts = New-HostsFixture -Name 'offline-hosts' -Content "104.16.0.2 manual.example`r`n"
+        $domainFile = Join-Path $script:offlineRoot 'sites.txt'
+        Set-Content $domainFile -Value @('manual.example', 'working.example')
+        $script:offlineArgs = @('-HostsPath', $script:offlineHosts, '-DomainsFile', $domainFile,
+            '-NoCfst', '-NoColoCache', '-VerifyDelayMs', '0')
+        $script:adapterFile = Join-Path $script:offlineRoot 'adapter.txt'
+    }
+
+    It '<Mode> 模式在 <State> 时于端点预检前中止' -ForEach @(
+        @{ Mode='写入'; State='unknown' }, @{ Mode='-DryRun'; State='unknown' },
+        @{ Mode='-Plan'; State='unknown' }, @{ Mode='-Plan'; State='tun' }
+    ) {
+        Set-Content $script:adapterFile -Value $State
+        $options = if ($Mode -eq '写入') { $script:offlineArgs } else { @($Mode) + $script:offlineArgs }
+        $r = Invoke-Cli -Script $script:offlineMain -Arguments $options
+        $r.ExitCode | Should -Be 3
+        $r.Output | Should -Match '已在测速前中止'
+        $r.Output | Should -Not -Match '探测端点：'
+    }
+
+    It 'DryRun 保留手工行，计划告警定位到行号，只拟写验证通过的 IP (<State>)' -ForEach @(
+        @{ State='正常网卡' }, @{ State='强制继续' }
+    ) {
+        $plan = Join-Path $script:offlineRoot 'result.json'
+        $options = @('-DryRun', '-PlanPath', $plan) + $script:offlineArgs
+        if ($State -eq '强制继续') {
+            Set-Content $script:adapterFile -Value 'unknown'
+            $options += '-Force'
+        } elseif (Test-Path $script:adapterFile) { Remove-Item -LiteralPath $script:adapterFile }
+        $before = (Get-FileHash $script:offlineHosts).Hash
+        $r = Invoke-Cli -Script $script:offlineMain -Arguments $options
+        $r.ExitCode | Should -Be 0 -Because $r.Output
+        $json = Get-Content -Raw $plan | ConvertFrom-Json
+        ($json.Decisions | Where-Object Domain -eq 'manual.example').Action | Should -Be 'release'
+        $json.Warnings | Should -HaveCount 1
+        $json.Warnings[0].Kind | Should -Be 'manual'
+        $json.Warnings[0].Line | Should -Be 1
+        $json.Warnings[0].IP | Should -Be '104.16.0.2'
+        $r.Output | Should -Match 'manual.example 第 1 行'
+        $json.Plan | Should -HaveCount 1
+        $json.Plan[0].Domain | Should -Be 'working.example'
+        $json.Plan[0].IP | Should -Be '104.16.0.1'
+        (Get-FileHash $script:offlineHosts).Hash | Should -Be $before
     }
 }
 

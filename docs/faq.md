@@ -63,7 +63,7 @@ TUN。但它无法完整识别 PAC/WPAD、WinHTTP、应用级代理和 WFP 透�
 不需要。所有 curl 都带 `--noproxy '*'`，CFST 启动前也会清空 `HTTP_PROXY/HTTPS_PROXY`
 环境变量。控制台仍会显示"系统代理已开启"，那只是信息提示，不代表探测或测速走了代理。
 
-唯一要避免的是 **TUN / 虚拟网卡模式**：检测到 TUN 时，写入、DryRun、Plan 都会中止
+检测到 **TUN / 虚拟网卡**或 Windows 无法查询网卡状态时，写入、DryRun、Plan 都会中止
 （DryRun/Plan 不写 hosts，但同样会真实请求站点），确认风险后可以加 `-Force`。
 `-Doctor` 只打 Cloudflare 公共端点，不受这条限制。
 

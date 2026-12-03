@@ -164,9 +164,13 @@ function Merge-IntoDomainsFile {
     param(
         [Parameter(Mandatory)][string]$Target,
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$NewDomains,
-        [string]$SourceName = 'import'
+        [string]$SourceName = 'import',
+        [string[]]$InputPaths = @()
     )
 
+    if (Test-SystemHostsPath -Path $Target) { throw "拒绝把合并目标指向系统 hosts：$Target" }
+    $conflict = Assert-OutputPathSafe -Path $Target -InputPaths $InputPaths
+    if ($conflict) { throw $conflict }
     if (-not (Test-Path -LiteralPath $Target)) {
         Write-DomainsFile -FilePath $Target -SourceName $SourceName -Domains $NewDomains -Note '新建文件'
         return [pscustomobject]@{ Added = $NewDomains.Count; Target = $Target; Backup = $null }

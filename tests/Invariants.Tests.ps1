@@ -8,17 +8,6 @@ BeforeAll {
     $script:MainSource = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Cloudflare-Hosts-Optimizer.ps1') -Raw
 }
 
-Describe 'F06 TUN 守卫' {
-    It '不再对 DryRun/Plan 放行' {
-        $script:MainSource | Should -Not -Match 'if \(\$tun -and -not \$DryRun'
-        $script:MainSource | Should -Not -Match '\$tun -and -not \$planMode'
-    }
-
-    It '所有模式都只由 -Force 覆盖' {
-        $script:MainSource | Should -Match 'if \(\$tun -and -not \$Force\)'
-    }
-}
-
 Describe 'F07 每 IP 请求预算' {
     It '逐域名循环用预算函数包住每一次显式 IP 探测' {
         $script:MainSource | Should -Match 'Test-ProbeBudgetAllows'

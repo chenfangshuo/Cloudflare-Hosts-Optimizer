@@ -74,7 +74,7 @@
 
 .PARAMETER Force
     与 -Rollback 同用时允许覆盖写入后被其他程序修改过的 hosts；
-    与正常流程同用时允许在检测到 TUN 网卡后继续。
+    与正常流程同用时允许在检测到 TUN 或网卡查询失败后继续。
 
 .PARAMETER Prune
     删除不再出现在 domains.txt 中的历史托管映射（默认保留）。
@@ -203,7 +203,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.6.4'
+$ScriptVersion = '0.6.5'
 # 脚本级参数在 Invoke-Main 里取不到 $PSBoundParameters，提前记下来：
 # 用户显式给的 -ProbeUrl 失败时不自动回退到备用端点；-InstallTask 用它决定透传哪些参数。
 $script:ScriptBoundParameters = @{}
@@ -294,32 +294,6 @@ function Show-ProxyCheck {
         Say '浏览器开着代理时，这些域名可能不走 hosts；本工具的测速不受影响。' 'DarkGray'
         foreach ($m in $missing) { Say "- $m" 'Yellow' }
     }
-}
-
-function Get-TunAdapters {
-    # 返回已启用的已知 TUN 虚拟网卡；缺少 NetAdapter 模块时返回 $null（与"没有 TUN"区分）
-    if (-not (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue)) { return $null }
-    # 前置逗号：空数组直接输出会被折叠成 $null，和"模块缺失"混淆
-    return , @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-            $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'TAP|TUN|Wintun|WireGuard|Tailscale|Clash|Mihomo'
-        })
-}
-
-function Test-TunAdapter {
-    $tun = Get-TunAdapters
-    if ($null -eq $tun) {
-        Say '网卡：缺少 NetAdapter 模块，跳过 TUN 检测' 'Yellow'
-        return $false
-    }
-    if ($tun.Count -gt 0) {
-        Say '网卡：检测到可能的 TUN 虚拟网卡' 'Red'
-        Say 'TUN 会接管流量，--noproxy 绕不过；正式运行会中止，确认风险后加 -Force 继续。' 'DarkGray'
-        foreach ($t in $tun) { Say "- $($t.Name) / $($t.InterfaceDescription)" 'Red' }
-        return $true
-    }
-    Say '网卡：未发现已知 TUN 虚拟网卡' 'Gray'
-    Say '只说明没有已知 TUN，不排除 WFP / 透明代理。' 'DarkGray'
-    return $false
 }
 
 function Invoke-Doctor {
@@ -467,15 +441,7 @@ function Invoke-Doctor {
         & $add '网络' 'WinINET 代理' $proxyStatus $proxyDetail
     }
 
-    $tun = Get-TunAdapters
-    if ($null -eq $tun) {
-        & $add '网络' 'TUN 网卡' 'SKIP' '缺少 NetAdapter 模块，无法检测'
-    } elseif ($tun.Count -gt 0) {
-        $names = ($tun | ForEach-Object { "$($_.Name)/$($_.InterfaceDescription)" }) -join '；'
-        & $add '网络' 'TUN 网卡' 'WARN' "$names。正式运行会中止，除非 -Force。"
-    } else {
-        & $add '网络' 'TUN 网卡' 'OK' '未发现已知 TUN 虚拟网卡（不排除 WFP/透明代理）'
-    }
+    $checks.Add((Get-TunCheck))
 
     # ---- 存储 ----
     $backupInfo = Get-DoctorBackupDir -HostsPath $doctorHostsPath -FallbackRoot $Root
@@ -570,6 +536,9 @@ function Invoke-Doctor {
 }
 
 function Invoke-TaskInstall {
+    if ($script:ScriptBoundParameters.ContainsKey('HostsPath')) {
+        Fail '计划任务只支持系统 hosts。请移除 -HostsPath 后注册；测试自定义 hosts 请手动运行脚本。' 2
+    }
     if ($TaskMode -eq 'AutoApply') { Assert-Admin }
     if ($script:ScriptBoundParameters.ContainsKey('Domains')) {
         Fail '-InstallTask 不支持 -Domains：域名数组没法安全写进任务命令行，也会把站点清单暴露在任务参数里。请用 domains.txt 或 -DomainsFile。' 2
@@ -766,11 +735,11 @@ function Invoke-Main {
 
     Start-Step '检查环境与端点' '约 5 秒' -Total 6
     Show-ProxyCheck -TargetDomains $domainList
-    $tun = Test-TunAdapter
-    # DryRun/Plan 同样会真实请求目标站，不能因为“不写 hosts”就放行 TUN
-    if ($tun -and -not $Force) {
-        Fail '检测到 TUN 网卡。--noproxy 只能绕过 HTTP 代理，绕不过 TUN；为避免测速和访问走代理，已中止。关闭 TUN/透明代理后重试，或确认风险后加 -Force 继续。' 3
+    $tun = Get-TunCheck
+    if ($tun.Status -ne 'OK' -and -not $Force) {
+        Fail "$($tun.Detail) 已在测速前中止。请检查网卡或关闭 TUN 后重试，确认出口安全后也可显式加 -Force。" 3
     }
+    Say "网卡：$($tun.Detail)" $(if ($tun.Status -eq 'OK') { 'Gray' } else { 'Yellow' })
     Say ''
 
     # ---- 读取 hosts（尽早校验结构，避免白扫几分钟才报错） ----
@@ -1241,9 +1210,7 @@ function Invoke-Main {
                 $ordered += $extra
             }
             $map[$d] = $ordered
-        } elseif ($action -eq 'release') {
-            if ($baselineFromBlock) { $dropPrevious += $d }
-        } elseif ($action -eq 'drop') {
+        } elseif ($action -in @('release', 'drop')) {
             $dropPrevious += $d
         }
 
@@ -1278,7 +1245,7 @@ function Invoke-Main {
         } elseif ($action -in @('keep', 'dns')) {
             Say ("{0,-24} 保留 {1}  [{2}]" -f $d, $displayIp, $reasonText) 'DarkGray'
         } elseif ($action -eq 'release') {
-            Say ("{0,-24} 该 zone 只服务自己的 IP，删除托管条目并交还 DNS  [{1}]" -f $d, $reasonText) 'DarkGray'
+            Say ("{0,-24} DNS 回退验证通过，计划沿用 DNS  [{1}]" -f $d, $reasonText) 'DarkGray'
         } elseif ($action -eq 'keep-unreachable') {
             Say ("{0,-24} 未验证通过，保留旧映射（-DropUnreachable 可删除）" -f $d) 'Yellow'
         } elseif ($action -eq 'drop') {
@@ -1302,7 +1269,7 @@ function Invoke-Main {
     # 删除托管条目后，如果区块外还有该域名的旧条目，hosts 仍会生效。
     if ($update.Warnings -and $update.Warnings.Count -gt 0) {
         Say ''
-        Say '警告：以下域名的托管条目已移除（DryRun 下为“将移除”），但 hosts 区块外仍有条目，仍会生效：' 'Yellow'
+        Say '警告：按本次计划，以下 hosts 区块外的映射仍会生效：' 'Yellow'
         foreach ($w in $update.Warnings) {
             $kind = if ($w.Kind -eq 'restored') { '已恢复的旧条目' } else { '手工条目' }
             Say ("- {0} 第 {1} 行：{2}（{3}）" -f $w.Domain, $w.Line, $w.Ip, $kind) 'Yellow'

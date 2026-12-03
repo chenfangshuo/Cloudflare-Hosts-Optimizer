@@ -83,7 +83,8 @@ curl.exe -sI https://example.com | findstr /i "server:"
    entries**; `-Prune` is required to drop mappings that are no longer listed.
 5. **Clash can stay on** while the script runs (every curl call uses `--noproxy '*'` and CFST
    clears proxy environment variables); but **for browsing through hosts, turn the proxy off or
-   put the domains in the bypass list**. A TUN adapter aborts the run unless you add `-Force`.
+   put the domains in the bypass list**. Scans stop if a TUN adapter is active or Windows cannot
+   report the adapter state. Use `-Force` to continue after checking your connection.
 6. Picked IPs drift over time — **re-run every 1–2 weeks**, or use a
    [scheduled task](docs/guide.md#定时运行). hosts only changes name resolution; IPv6 is not
    optimised yet.
